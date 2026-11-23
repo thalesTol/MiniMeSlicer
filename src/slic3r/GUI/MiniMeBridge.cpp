@@ -10,6 +10,7 @@
 #include "GLToolbar.hpp"
 #include "GUI_ObjectList.hpp"
 #include "MiniMePricing.hpp"
+#include "MiniMeShapes.hpp"
 #include "ObjectDataViewModel.hpp"
 #include "Tab.hpp"
 #include "Gizmos/GLGizmosManager.hpp"
@@ -37,6 +38,7 @@
 #include "libslic3r/AABBMesh.hpp"
 #include "libslic3r/QuadricEdgeCollapse.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/MeshBoolean.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 
 #include <boost/asio.hpp>
@@ -152,6 +154,24 @@ bool flag(const json &args, const char *key, bool def)
     return args[key].get<bool>();
 }
 
+// a name no other object has: "Badge", then "Badge 2", "Badge 3"...
+std::string unique_object_name(const std::string &wanted, const ModelObject *self = nullptr)
+{
+    const Model &model = plater()->model();
+    auto taken = [&](const std::string &n) {
+        for (const ModelObject *o : model.objects)
+            if (o != self && o->name == n)
+                return true;
+        return false;
+    };
+    const std::string base = wanted.empty() ? "Object" : wanted;
+    if (!taken(base))
+        return base;
+    for (int i = 2;; ++i)
+        if (const std::string n = base + " " + std::to_string(i); !taken(n))
+            return n;
+}
+
 // an object by index or name
 int find_object(const json &args, const char *key = "object")
 {
@@ -170,9 +190,19 @@ int find_object(const json &args, const char *key = "object")
     }
     if (v.is_string()) {
         const std::string name = v.get<std::string>();
+        std::vector<int>  exact;
         for (size_t i = 0; i < model.objects.size(); ++i)
             if (model.objects[i]->name == name)
-                return int(i);
+                exact.push_back(int(i));
+        if (exact.size() == 1)
+            return exact.front();
+        if (exact.size() > 1) {
+            std::string list;
+            for (int i : exact)
+                list += (list.empty() ? "" : ", ") + std::to_string(i);
+            throw ToolError(std::to_string(exact.size()) + " objects are called '" + name + "' (indexes " + list +
+                            "); use the index, or rename one with transform_object 'name'");
+        }
         int found = -1, count = 0;
         for (size_t i = 0; i < model.objects.size(); ++i)
             if (lower(model.objects[i]->name).find(lower(name)) != std::string::npos) {
@@ -817,16 +847,24 @@ json tool_assemble(const json &args)
             throw ToolError("give at least two different objects");
         close_gizmo();
         const size_t before = p->model().objects.size();
+        std::set<size_t> old_ids;
+        for (const ModelObject *o : p->model().objects)
+            old_ids.insert(o->id().id);
         wxGetApp().obj_list()->merge_objects(idxs);
         Model &model = p->model();
         if (model.objects.size() != before - idxs.size() + 1)
             throw ToolError("MiniMe did not assemble them (are they on the same plate?)");
-        // the assembled object is the one with the most parts
-        int best = 0;
+        // the assembled object is the one that was not there before
+        int best = -1;
         for (size_t i = 0; i < model.objects.size(); ++i)
-            if (model.objects[i]->volumes.size() > model.objects[best]->volumes.size())
+            if (old_ids.count(model.objects[i]->id().id) == 0)
                 best = int(i);
-        const ModelObject *mo = model.objects[best];
+        if (best < 0)
+            throw ToolError("MiniMe assembled them, but the new object was not found; call get_scene");
+        ModelObject *mo = model.objects[best];
+        // a name of its own, so that no other object answers to it
+        mo->name = unique_object_name(str(args, "name", mo->name), mo);
+        wxGetApp().obj_list()->sync_name_from_model(best, -1);
         return {{"assembled_object", best}, {"name", mo->name}, {"parts", parts_json(best, mo, plate_of_instance(best, 0))},
                 {"note", "the parts kept their places; parts can now sit at any height inside the object (move_part)"}};
     });
@@ -940,8 +978,10 @@ json tool_delete(const json &args)
 }
 
 // a solid from outlines: bottom at z0, top at z1 (unscaled mm, plate world coordinates)
-indexed_triangle_set extrude_outlines(const ExPolygons &outlines, double z0, double z1)
+indexed_triangle_set extrude_outlines(const ExPolygons &outlines_in, double z0, double z1)
 {
+    // 5 micrometres: invisible, but no two corners closer than a float vertex can tell apart, no slivers
+    ExPolygons outlines = union_ex(expolygons_simplify(outlines_in, scale_(0.005)));
     indexed_triangle_set its;
     auto add_tri = [&its](const Vec3d &a, const Vec3d &b, const Vec3d &c) {
         const int i = int(its.vertices.size());
@@ -1014,10 +1054,261 @@ ExPolygons object_outline(const ModelObject *mo, double z, int only_part)
     return union_ex(all);
 }
 
+// a circle as a polygon (scaled), 'seg' corners (0 = by size)
+Polygon circle_polygon(double cx, double cy, double r, int seg = 0)
+{
+    if (seg <= 0)
+        seg = std::clamp(int(std::ceil(2. * M_PI * r / 0.3)), 24, 240);
+    Polygon poly;
+    for (int i = 0; i < seg; ++i) {
+        const double a = 2. * M_PI * i / seg;
+        poly.points.emplace_back(scaled(cx + r * std::cos(a)), scaled(cy + r * std::sin(a)));
+    }
+    return poly;
+}
+
+// a cone or frustum standing on z0: bottom diameter d0, top diameter d1 (0 = a point)
+indexed_triangle_set make_frustum(double cx, double cy, double z0, double d0, double d1, double h)
+{
+    indexed_triangle_set its;
+    const int seg = std::clamp(int(std::ceil(M_PI * std::max(d0, d1) / 0.3)), 24, 240);
+    const double r0 = d0 / 2., r1 = d1 / 2.;
+    // centre bottom, centre top, then the bottom ring, then the top ring
+    its.vertices.emplace_back(float(cx), float(cy), float(z0));
+    its.vertices.emplace_back(float(cx), float(cy), float(z0 + h));
+    for (int i = 0; i < seg; ++i) {
+        const double a = 2. * M_PI * i / seg;
+        its.vertices.emplace_back(float(cx + r0 * std::cos(a)), float(cy + r0 * std::sin(a)), float(z0));
+    }
+    for (int i = 0; i < seg; ++i) {
+        const double a = 2. * M_PI * i / seg;
+        its.vertices.emplace_back(float(cx + r1 * std::cos(a)), float(cy + r1 * std::sin(a)), float(z0 + h));
+    }
+    for (int i = 0; i < seg; ++i) {
+        const int j = (i + 1) % seg;
+        const int b0 = 2 + i, b1 = 2 + j, t0 = 2 + seg + i, t1 = 2 + seg + j;
+        its.indices.emplace_back(0, b1, b0); // bottom, facing down
+        if (r1 > 1e-6) {
+            its.indices.emplace_back(1, t0, t1); // top, facing up
+            its.indices.emplace_back(b0, b1, t1);
+            its.indices.emplace_back(b0, t1, t0);
+        } else
+            its.indices.emplace_back(b0, b1, 1); // to the point
+    }
+    its_compactify_vertices(its);
+    return its;
+}
+
+// turns a flat outline about (cx, cy) by deg, and mirrors it left-right first when asked
+void turn_outline(ExPolygons &shape, double cx, double cy, double deg, bool mirror)
+{
+    if (!mirror && std::abs(deg) < 1e-9)
+        return;
+    const Point c(scaled(cx), scaled(cy));
+    for (ExPolygon &ex : shape) {
+        ex.translate(-c.x(), -c.y());
+        if (mirror)
+            ex.scale(-1., 1.);
+        if (std::abs(deg) > 1e-9)
+            ex.rotate(deg * M_PI / 180.);
+        ex.translate(c);
+        ex.contour.make_counter_clockwise();
+        for (Polygon &h : ex.holes)
+            h.make_clockwise();
+    }
+}
+
+// The solid of one add_part / create_object shape, in plate world coordinates: its middle at 'center', its bottom at z0.
+// 'mo' is the object the part goes into (for 'outline'); may be null.
+indexed_triangle_set make_shape(const json &args, const ModelObject *mo, const Vec2d &center, double z0, std::string &made)
+{
+    Plater           *p     = plater();
+    const std::string shape = lower(str(args, "shape", "box"));
+    const double      turn  = num(args, "rotate_deg", 0.);
+    const bool        flip  = flag(args, "mirror", false);
+    auto size_arg = [&](int n, const char *what) {
+        if (!args.contains("size_mm") || !args["size_mm"].is_array() || int(args["size_mm"].size()) != n)
+            throw ToolError(std::string("give 'size_mm' as ") + what);
+        std::vector<double> v;
+        for (const json &e : args["size_mm"]) {
+            if (!e.is_number())
+                throw ToolError("'size_mm' holds numbers");
+            v.push_back(e.get<double>());
+        }
+        return v;
+    };
+    auto positive = [](const std::vector<double> &v) {
+        for (double e : v)
+            if (e <= 0.)
+                throw ToolError("sizes must be above 0");
+    };
+    // a flat outline (centred on 'center') made into a solid of height h
+    auto slab = [&](ExPolygons outline, double h) {
+        turn_outline(outline, center.x(), center.y(), turn, flip);
+        return extrude_outlines(outline, z0, z0 + h);
+    };
+    auto mm = [](double v) {
+        std::ostringstream o;
+        o << r2(v);
+        return o.str();
+    };
+    indexed_triangle_set its;
+    if (shape == "box" || shape == "rounded_box") {
+        const std::vector<double> s = size_arg(3, "[x, y, z]");
+        positive(s);
+        const double r = shape == "rounded_box" ? num(args, "corner_radius_mm", 2.) : 0.;
+        its  = slab({rounded_rect(s[0], s[1], r, center.x(), center.y())}, s[2]);
+        made = shape + " " + mm(s[0]) + " x " + mm(s[1]) + " x " + mm(s[2]) + " mm";
+    } else if (shape == "cylinder") {
+        const std::vector<double> s = size_arg(2, "[diameter, height]");
+        positive(s);
+        its  = slab({ExPolygon(circle_polygon(center.x(), center.y(), s[0] / 2.))}, s[1]);
+        made = "cylinder d " + mm(s[0]) + " x " + mm(s[1]) + " mm";
+    } else if (shape == "tube") {
+        // a ring: a keyring loop, a spacer, a bushing
+        const std::vector<double> s = size_arg(3, "[outer diameter, inner diameter, height]");
+        if (s[0] <= 0. || s[2] <= 0. || s[1] < 0. || s[1] >= s[0])
+            throw ToolError("tube: the outer diameter must be bigger than the inner one, and the height above 0");
+        ExPolygon ring(circle_polygon(center.x(), center.y(), s[0] / 2.));
+        if (s[1] > 0.) {
+            Polygon hole = circle_polygon(center.x(), center.y(), s[1] / 2.);
+            hole.make_clockwise();
+            ring.holes.push_back(hole);
+        }
+        its  = slab({ring}, s[2]);
+        made = "tube d " + mm(s[0]) + " / hole " + mm(s[1]) + " x " + mm(s[2]) + " mm";
+    } else if (shape == "cone") {
+        const std::vector<double> s = size_arg(3, "[bottom diameter, top diameter (0 = a point), height]");
+        if (s[0] < 0. || s[1] < 0. || s[2] <= 0. || (s[0] <= 0. && s[1] <= 0.))
+            throw ToolError("cone: diameters 0 or more (not both 0), height above 0");
+        if (s[0] <= 0.) {
+            // a point at the bottom: build it the other way up
+            its = make_frustum(center.x(), center.y(), 0., s[1], 0., s[2]);
+            for (Vec3f &v : its.vertices)
+                v.z() = float(z0 + s[2]) - v.z();
+            for (stl_triangle_vertex_indices &f : its.indices)
+                std::swap(f[1], f[2]);
+        } else
+            its = make_frustum(center.x(), center.y(), z0, s[0], s[1], s[2]);
+        made = "cone d " + mm(s[0]) + " to " + mm(s[1]) + " x " + mm(s[2]) + " mm";
+    } else if (shape == "sphere") {
+        const std::vector<double> s = size_arg(1, "[diameter]");
+        positive(s);
+        its = its_make_sphere(s[0] / 2., 2. * M_PI / std::clamp(std::ceil(M_PI * s[0] / 0.4), 24., 180.));
+        for (Vec3f &v : its.vertices)
+            v += Vec3f(float(center.x()), float(center.y()), float(z0 + s[0] / 2.));
+        made = "sphere d " + mm(s[0]) + " mm";
+    } else if (shape == "polygon") {
+        // any flat outline: [[x, y], ...] around (0, 0)
+        if (!args.contains("points_mm") || !args["points_mm"].is_array() || args["points_mm"].size() < 3)
+            throw ToolError("polygon: give 'points_mm', at least 3 [x, y] corners around (0, 0)");
+        Polygon poly;
+        for (const json &pt : args["points_mm"]) {
+            if (!pt.is_array() || pt.size() != 2 || !pt[0].is_number() || !pt[1].is_number())
+                throw ToolError("each of 'points_mm' is [x, y]");
+            poly.points.emplace_back(scaled(center.x() + pt[0].get<double>()), scaled(center.y() + pt[1].get<double>()));
+        }
+        const double h = num(args, "height_mm", 0.);
+        if (h <= 0.)
+            throw ToolError("polygon: give 'height_mm', its thickness");
+        ExPolygons outline = union_ex(Polygons{poly});
+        if (outline.empty())
+            throw ToolError("polygon: the corners make no area (they must not cross each other)");
+        its  = slab(outline, h);
+        made = "polygon with " + std::to_string(poly.points.size()) + " corners, " + mm(h) + " mm thick";
+    } else if (shape == "text") {
+        // letters from a font on this computer, as one part (raised text, or a negative part for engraved text)
+        const double h  = num(args, "height_mm", 1.);
+        const double th = num(args, "text_height_mm", 8.);
+        if (h <= 0.)
+            throw ToolError("text: 'height_mm' is its thickness, above 0");
+        std::string font_used;
+        ExPolygons  outline;
+        try {
+            outline = MiniMe::text_outline(str(args, "text", ""), str(args, "font", ""), th, font_used);
+        } catch (const std::exception &e) {
+            throw ToolError(std::string("text: ") + e.what());
+        }
+        for (ExPolygon &ex : outline)
+            ex.translate(Point(scaled(center.x()), scaled(center.y())));
+        const BoundingBox b = get_extents(outline);
+        its  = slab(outline, h);
+        made = "text '" + str(args, "text", "") + "', " + mm(unscale<double>(b.size().x())) + " x " + mm(th) + " mm, " + mm(h) +
+               " mm thick, font " + boost::filesystem::path(font_used).filename().string();
+    } else if (shape == "outline") {
+        // the outline of an object (or one of its parts) at a height, made into a slab
+        const ModelObject *src = mo;
+        if (args.contains("outline_of") && !args["outline_of"].is_null())
+            src = p->model().objects[find_object(json{{"object", args["outline_of"]}})];
+        if (src == nullptr)
+            throw ToolError("outline: give 'outline_of', the object to take the outline from");
+        int src_part = -1;
+        if (args.contains("outline_part") && !args["outline_part"].is_null())
+            src_part = find_part(src, json{{"part", args["outline_part"]}});
+        // by default the middle of the part (or of the object)
+        const BoundingBoxf3 sbb   = src_part >= 0 ? part_box(src, src->volumes[src_part]) : src->instance_bounding_box(0);
+        const double        at    = num(args, "outline_at_z_mm", (sbb.min.z() + sbb.max.z()) / 2.);
+        const double        h     = num(args, "height_mm", 0.);
+        const double        inset = num(args, "inset_mm", 0.);
+        if (h <= 0.)
+            throw ToolError("give 'height_mm', the thickness of the slab");
+        ExPolygons outline = object_outline(src, at, src_part);
+        if (outline.empty())
+            throw ToolError("nothing of that object is at z " + mm(at) + " mm");
+        if (inset != 0.)
+            outline = offset_ex(outline, float(scale_(-inset)));
+        if (outline.empty())
+            throw ToolError("the inset leaves nothing");
+        const Vec2d oc = unscale(get_extents(outline).center());
+        if (args.contains("center_on_plate_mm") || mo == nullptr)
+            for (ExPolygon &ex : outline)
+                ex.translate(Point(scaled(center.x() - oc.x()), scaled(center.y() - oc.y())));
+        else {
+            // where it is: turn it about its own middle
+            ExPolygons turned = outline;
+            turn_outline(turned, oc.x(), oc.y(), turn, flip);
+            its  = extrude_outlines(turned, z0, z0 + h);
+            made = "outline of '" + src->name + "' at z " + mm(at) + " mm, inset " + mm(inset) + " mm, " + mm(h) + " mm thick";
+            return its;
+        }
+        its  = slab(outline, h);
+        made = "outline of '" + src->name + "' at z " + mm(at) + " mm, inset " + mm(inset) + " mm, " + mm(h) + " mm thick";
+    } else if (shape == "file") {
+        const std::string path = str(args, "path", "");
+        const std::string ext  = lower(boost::filesystem::path(path).extension().string());
+        if (path.empty() || (ext != ".stl" && ext != ".obj") || !boost::filesystem::exists(path))
+            throw ToolError("give 'path', an existing .stl or .obj file");
+        // the file's own solids as they are in the file (it has no placed instance, so Model::mesh() would be empty)
+        Model        loaded = Model::read_from_file(path, nullptr, nullptr, LoadStrategy::LoadModel);
+        TriangleMesh m;
+        for (const ModelObject *lo : loaded.objects)
+            for (const ModelVolume *lv : lo->volumes)
+                if (lv->is_model_part()) {
+                    TriangleMesh vm = lv->mesh();
+                    vm.transform(lv->get_matrix());
+                    m.merge(vm);
+                }
+        if (m.empty())
+            throw ToolError("the file has no solid in it");
+        if (std::abs(turn) > 1e-9)
+            m.rotate_z(float(turn * M_PI / 180.));
+        if (flip)
+            m.mirror_x();
+        const BoundingBoxf3 mb = m.bounding_box();
+        m.translate(float(center.x() - mb.center().x()), float(center.y() - mb.center().y()), float(z0 - mb.min.z()));
+        its  = m.its;
+        made = "from " + boost::filesystem::path(path).filename().string() + " (" + mm(mb.size().x()) + " x " + mm(mb.size().y()) + " x " +
+               mm(mb.size().z()) + " mm)";
+    } else
+        throw ToolError("'shape' is box, rounded_box, cylinder, tube, cone, sphere, polygon, text, outline or file");
+    if (its.indices.empty())
+        throw ToolError("the shape came out empty");
+    return its;
+}
+
 // one add_part (on the GUI thread)
 json add_part_gui(const json &args)
 {
-    const std::string shape = lower(str(args, "shape", "box"));
     const std::string type  = lower(str(args, "type", "part"));
     if (type != "part" && type != "modifier" && type != "negative")
         throw ToolError("'type' is part, modifier or negative");
@@ -1035,77 +1326,9 @@ json add_part_gui(const json &args)
                 throw ToolError("'center_on_plate_mm' is [x, y] on the plate");
             center = Vec2d(o.x() + c[0].get<double>(), o.y() + c[1].get<double>());
         }
-        const double z0 = num(args, "bottom_z_mm", 0.);
-        auto size_arg = [&](int n) {
-            if (!args.contains("size_mm") || !args["size_mm"].is_array() || int(args["size_mm"].size()) != n)
-                throw ToolError(std::string("give 'size_mm' as ") + (n == 3 ? "[x, y, z]" : "[diameter, height]"));
-            std::vector<double> v;
-            for (const json &e : args["size_mm"])
-                v.push_back(e.get<double>());
-            for (double e : v)
-                if (e <= 0.)
-                    throw ToolError("sizes must be above 0");
-            return v;
-        };
-        indexed_triangle_set its;
+        const double         z0 = num(args, "bottom_z_mm", 0.);
         std::string          made;
-        if (shape == "box" || shape == "rounded_box") {
-            const std::vector<double> s = size_arg(3);
-            const double r = shape == "rounded_box" ? num(args, "corner_radius_mm", 2.) : 0.;
-            its  = extrude_outlines({rounded_rect(s[0], s[1], r, center.x(), center.y())}, z0, z0 + s[2]);
-            made = shape + " " + std::to_string(r2(s[0])) + " x " + std::to_string(r2(s[1])) + " x " + std::to_string(r2(s[2])) + " mm";
-        } else if (shape == "cylinder") {
-            const std::vector<double> s = size_arg(2);
-            its = its_make_cylinder(s[0] / 2., s[1], 2. * M_PI / 120.);
-            for (Vec3f &v : its.vertices)
-                v += Vec3f(float(center.x()), float(center.y()), float(z0));
-            made = "cylinder d " + std::to_string(r2(s[0])) + " x " + std::to_string(r2(s[1])) + " mm";
-        } else if (shape == "outline") {
-            // the outline of an object (or one of its parts) at a height, made into a slab
-            const ModelObject *src = mo;
-            if (args.contains("outline_of") && !args["outline_of"].is_null())
-                src = p->model().objects[find_object(json{{"object", args["outline_of"]}})];
-            int src_part = -1;
-            if (args.contains("outline_part") && !args["outline_part"].is_null())
-                src_part = find_part(src, json{{"part", args["outline_part"]}});
-            // by default the middle of the part (or of the object)
-            const BoundingBoxf3 sbb = src_part >= 0 ? part_box(src, src->volumes[src_part]) : src->instance_bounding_box(0);
-            const double at   = num(args, "outline_at_z_mm", (sbb.min.z() + sbb.max.z()) / 2.);
-            const double h    = num(args, "height_mm", 0.);
-            const double inset = num(args, "inset_mm", 0.);
-            if (h <= 0.)
-                throw ToolError("give 'height_mm', the thickness of the slab");
-            ExPolygons outline = object_outline(src, at, src_part);
-            if (outline.empty())
-                throw ToolError("nothing of that object is at z " + std::to_string(r2(at)) + " mm");
-            if (inset != 0.)
-                outline = offset_ex(outline, float(scale_(-inset)));
-            if (outline.empty())
-                throw ToolError("the inset leaves nothing");
-            if (args.contains("center_on_plate_mm")) {
-                const BoundingBox b = get_extents(outline);
-                const Vec2d       c = unscale(b.center());
-                for (ExPolygon &ex : outline)
-                    ex.translate(Point(scaled(center.x() - c.x()), scaled(center.y() - c.y())));
-            }
-            its  = extrude_outlines(outline, z0, z0 + h);
-            made = "outline of '" + src->name + "' at z " + std::to_string(r2(at)) + " mm, inset " + std::to_string(r2(inset)) + " mm, " +
-                   std::to_string(r2(h)) + " mm thick";
-        } else if (shape == "file") {
-            const std::string path = str(args, "path", "");
-            const std::string ext  = lower(boost::filesystem::path(path).extension().string());
-            if (path.empty() || (ext != ".stl" && ext != ".obj") || !boost::filesystem::exists(path))
-                throw ToolError("give 'path', an existing .stl or .obj file");
-            Model loaded = Model::read_from_file(path, nullptr, nullptr, LoadStrategy::LoadModel);
-            TriangleMesh m = loaded.mesh();
-            const BoundingBoxf3 mb = m.bounding_box();
-            m.translate(float(center.x() - mb.center().x()), float(center.y() - mb.center().y()), float(z0 - mb.min.z()));
-            its  = m.its;
-            made = "from " + boost::filesystem::path(path).filename().string();
-        } else
-            throw ToolError("'shape' is box, rounded_box, cylinder, outline or file");
-        if (its.indices.empty())
-            throw ToolError("the shape came out empty");
+        indexed_triangle_set its = make_shape(args, mo, center, z0, made);
 
         close_gizmo();
         Plater::TakeSnapshot snapshot(p, "Claude: add part to " + mo->name);
@@ -1159,6 +1382,564 @@ json tool_add_part(const json &args)
         }
         return {{"added", added}, {"parts", last["parts"]}};
     });
+}
+
+// ------------------------------------------------------------------------------------------------ new objects, plates
+
+// the plate a new object goes to: 'plate' (the plate count = a new plate), else the current one
+int target_plate(const json &args)
+{
+    Plater        *p      = plater();
+    PartPlateList &plates = p->get_partplate_list();
+    if (args.contains("plate") && args["plate"].is_number_integer() && args["plate"].get<int>() == plates.get_plate_count()) {
+        if (!p->can_add_plate())
+            throw ToolError("MiniMe cannot add another plate now (it is slicing, or has the most plates it can)");
+        plates.create_plate();
+        plates.update_plate_trans(plates.get_plate_count());
+        return plates.get_plate_count() - 1;
+    }
+    return plate_arg(args);
+}
+
+// where something of this size goes on a plate: [x, y] given, the middle of an empty plate, or the nearest free spot
+Vec2d spot_on_plate(const json &args, int pi, const Vec2d &size)
+{
+    Plater        *p      = plater();
+    PartPlateList &plates = p->get_partplate_list();
+    if (args.contains("center_on_plate_mm")) {
+        const json &c = args["center_on_plate_mm"];
+        if (!c.is_array() || c.size() != 2 || !c[0].is_number() || !c[1].is_number())
+            throw ToolError("'center_on_plate_mm' is [x, y] on the plate");
+        return plate_origin(pi) + Vec2d(c[0].get<double>(), c[1].get<double>());
+    }
+    const Vec3d mid = plates.get_plate(pi)->get_build_volume().center();
+    if (plates.get_plate(pi)->get_obj_and_inst_set().empty())
+        return Vec2d(mid.x(), mid.y());
+    if (pi != plates.get_curr_plate_index())
+        p->select_plate(pi);
+    const Vec2f cell = p->canvas3D()->get_nearest_empty_cell(Vec2f(float(mid.x()), float(mid.y())), Vec2f(float(size.x() + 1.), float(size.y() + 1.)));
+    return cell.cast<double>();
+}
+
+struct NewPart
+{
+    indexed_triangle_set its; // plate world coordinates
+    std::string          name;
+    int                  filament{0};
+    ModelVolumeType      type{ModelVolumeType::MODEL_PART};
+};
+
+// a new object made of these parts, where they are; returns its index
+int add_new_object(const std::string &name, std::vector<NewPart> parts)
+{
+    Plater *p     = plater();
+    Model  &model = p->model();
+    BoundingBoxf3 bb;
+    for (const NewPart &np : parts)
+        if (np.type == ModelVolumeType::MODEL_PART)
+            bb.merge(bounding_box(np.its));
+    if (!bb.defined)
+        throw ToolError("nothing solid to make");
+    const Vec3d  off(bb.center().x(), bb.center().y(), bb.min.z());
+    ModelObject *obj = model.add_object();
+    obj->name        = unique_object_name(name, obj);
+    for (NewPart &np : parts) {
+        TriangleMesh mesh(std::move(np.its));
+        mesh.translate(-off.cast<float>());
+        ModelVolume *mv = obj->add_volume(std::move(mesh), np.type);
+        mv->name        = np.name;
+        if (np.filament > 0 && np.type != ModelVolumeType::NEGATIVE_VOLUME)
+            mv->config.set_key_value("extruder", new ConfigOptionInt(np.filament));
+    }
+    if (!parts.empty() && parts.front().filament > 0)
+        obj->config.set_key_value("extruder", new ConfigOptionInt(parts.front().filament));
+    ModelInstance *inst = obj->add_instance();
+    inst->set_offset(off);
+    obj->invalidate_bounding_box();
+    obj->ensure_on_bed(false);
+    model.set_assembly_pos(obj);
+    const size_t idx = model.objects.size() - 1;
+    wxGetApp().obj_list()->paste_objects_into_list({idx});
+    p->set_plater_dirty(true);
+    return int(idx);
+}
+
+json object_summary(int idx)
+{
+    const ModelObject  *mo = plater()->model().objects[idx];
+    const BoundingBoxf3 bb = mo->instance_bounding_box(0);
+    const int           pi = plate_of_instance(idx, 0);
+    const Vec2d         o  = plate_origin(pi);
+    return {{"index", idx}, {"name", mo->name}, {"plate", pi}, {"center_on_plate_mm", xy(Vec2d(bb.center().x() - o.x(), bb.center().y() - o.y()))},
+            {"size_mm", xyz(bb.size())}};
+}
+
+json tool_create_object(const json &args)
+{
+    return on_gui([args]() -> json {
+        Plater *p = plater();
+        close_gizmo();
+        Plater::TakeSnapshot snapshot(p, "Claude: new object");
+        const int   pi = target_plate(args);
+        std::string made;
+        // made at the plate's middle first, then moved to its spot
+        const Vec3d          mid = p->get_partplate_list().get_plate(pi)->get_build_volume().center();
+        indexed_triangle_set its = make_shape(args, nullptr, Vec2d(mid.x(), mid.y()), 0., made);
+        const BoundingBoxf3  bb  = bounding_box(its);
+        const Vec2d          at  = spot_on_plate(args, pi, Vec2d(bb.size().x(), bb.size().y()));
+        for (Vec3f &v : its.vertices)
+            v += Vec3f(float(at.x() - bb.center().x()), float(at.y() - bb.center().y()), 0.f);
+        const int fil = args.contains("filament") ? check_filament(int(num(args, "filament", 1)), false) : 0;
+        const int idx = add_new_object(str(args, "name", lower(str(args, "shape", "box"))), {NewPart{std::move(its), str(args, "name", made), fil}});
+        json j = object_summary(idx);
+        j["made"] = made;
+        j["note"] = "add more with add_part (shapes, text, holes as negative parts); move it with transform_object";
+        return j;
+    }, 120000);
+}
+
+json tool_add_filament(const json &args)
+{
+    return on_gui([args]() -> json {
+        PresetBundle     *pb     = wxGetApp().preset_bundle;
+        const size_t      before = pb->filament_presets.size();
+        const std::string col    = str(args, "colour", "");
+        wxColour          c      = col.empty() ? Plater::get_next_color_for_filament() : wxColour(wxString::FromUTF8(col));
+        if (!c.IsOk())
+            throw ToolError("'colour' is #RRGGBB");
+        std::string preset = str(args, "preset", "");
+        if (!preset.empty() && pb->filaments.find_preset(preset, false) == nullptr)
+            throw ToolError("no filament preset called '" + preset + "' (get_scene lists the ones in use)");
+        close_gizmo();
+        plater()->sidebar().add_custom_filament(c, preset);
+        const size_t after = pb->filament_presets.size();
+        if (after <= before)
+            throw ToolError("MiniMe did not add a filament (it has the most it can, or it is busy)");
+        plater()->set_plater_dirty(true);
+        return {{"added_filament", int(after)}, {"filaments", int(after)}, {"preset", pb->filament_presets.back()},
+                {"note", "set its colour with set_filament_colour if needed; give it to parts with set_filament / paint_color"}};
+    });
+}
+
+json tool_list_fonts(const json &args)
+{
+    const std::vector<std::string> names = MiniMe::font_names(str(args, "query", ""), size_t(std::clamp(int(num(args, "limit", 60)), 1, 500)));
+    return {{"fonts", names}, {"note", "use the name as 'font' for the text shape (add_part / create_object)"}};
+}
+
+json tool_plates(const json &args)
+{
+    const std::string action = lower(str(args, "action", "list"));
+    return on_gui([args, action]() -> json {
+        Plater        *p      = plater();
+        PartPlateList &plates = p->get_partplate_list();
+        auto list = [&]() {
+            json out = json::array();
+            for (int i = 0; i < plates.get_plate_count(); ++i) {
+                json objs = json::array();
+                for (size_t oi = 0; oi < p->model().objects.size(); ++oi)
+                    if (plate_of_instance(int(oi), 0) == i)
+                        objs.push_back({{"index", oi}, {"name", p->model().objects[oi]->name}});
+                out.push_back({{"plate", i}, {"objects", objs}});
+            }
+            return json{{"plates", out}, {"current_plate", plates.get_curr_plate_index()}};
+        };
+        if (action == "list")
+            return list();
+        close_gizmo();
+        if (action == "add") {
+            if (!p->can_add_plate())
+                throw ToolError("MiniMe cannot add another plate now (it is slicing, or has the most plates it can)");
+            Plater::TakeSnapshot snapshot(p, "Claude: add plate");
+            plates.create_plate();
+            plates.update_plate_trans(plates.get_plate_count());
+            json j = list();
+            j["added_plate"] = plates.get_plate_count() - 1;
+            return j;
+        }
+        if (action == "delete") {
+            if (!args.contains("plate") || !args["plate"].is_number_integer())
+                throw ToolError("give the 'plate' to delete");
+            const int pi = plate_arg(args);
+            if (plates.get_plate_count() < 2)
+                throw ToolError("the only plate cannot be deleted");
+            std::vector<int> on_it;
+            for (size_t oi = 0; oi < p->model().objects.size(); ++oi)
+                if (plate_of_instance(int(oi), 0) == pi)
+                    on_it.push_back(int(oi));
+            if (!on_it.empty() && !flag(args, "delete_objects", false))
+                throw ToolError("plate " + std::to_string(pi) + " has " + std::to_string(on_it.size()) +
+                                " object(s); move them away first, or give delete_objects=true to delete them with the plate");
+            Plater::TakeSnapshot snapshot(p, "Claude: delete plate");
+            json gone = json::array();
+            for (auto it = on_it.rbegin(); it != on_it.rend(); ++it) {
+                gone.push_back(p->model().objects[*it]->name);
+                wxGetApp().obj_list()->delete_from_model_and_list(itObject, *it, -1);
+            }
+            if (p->delete_plate(pi) < 0)
+                throw ToolError("MiniMe did not delete the plate");
+            p->set_plater_dirty(true);
+            json j = list();
+            j["deleted_plate"] = pi;
+            if (!gone.empty())
+                j["deleted_objects"] = gone;
+            j["note"] = "the plates after it moved down one number";
+            return j;
+        }
+        throw ToolError("'action' is list, add or delete");
+    });
+}
+
+// ------------------------------------------------------------------------------------------------ split, boolean
+
+json tool_split_object(const json &args)
+{
+    const std::string to = lower(str(args, "to", "objects"));
+    if (to != "objects" && to != "parts")
+        throw ToolError("'to' is objects or parts");
+    return on_gui([args, to]() -> json {
+        Plater      *p       = plater();
+        Model       &model   = p->model();
+        const int    obj_idx = find_object(args);
+        ModelObject *mo      = model.objects[obj_idx];
+        ObjectList  *list    = wxGetApp().obj_list();
+        close_gizmo();
+        if (to == "parts") {
+            int vi = 0;
+            if (args.contains("part") && !args["part"].is_null())
+                vi = find_part(mo, args);
+            else if (mo->volumes.size() > 1)
+                throw ToolError("the object has several parts; say which 'part' to split");
+            ModelVolume *mv = mo->volumes[vi];
+            if (!mv->is_model_part() || !mv->is_splittable())
+                throw ToolError("that part is one piece (nothing separate to split off)");
+            const size_t before = mo->volumes.size();
+            list->select_items(std::vector<ObjectVolumeID>{{mo, mo->volumes.size() > 1 ? mv : nullptr}});
+            list->split(true);
+            if (mo->volumes.size() == before)
+                throw ToolError("MiniMe did not split it (it may be one piece)");
+            p->set_plater_dirty(true);
+            return {{"object", mo->name}, {"parts", parts_json(obj_idx, mo, plate_of_instance(obj_idx, 0))},
+                    {"note", "every separate piece is now its own part, in place; set_filament / delete / move_part them"}};
+        }
+        // to objects
+        bool splittable = false;
+        for (const ModelVolume *mv : mo->volumes)
+            if (mv->is_model_part() && (mo->volumes.size() > 1 || mv->is_splittable()))
+                splittable = true;
+        if (!splittable)
+            throw ToolError("the object is one piece: nothing separate to split off (use cut_object to cut it)");
+        const std::string name = mo->name;
+        std::set<size_t>  old;
+        for (const ModelObject *o : model.objects)
+            old.insert(o->id().id);
+        list->select_items(std::vector<ObjectVolumeID>{{mo, nullptr}});
+        p->split_object(mo, true);
+        json made = json::array();
+        int  n    = 0;
+        for (size_t i = 0; i < model.objects.size(); ++i) {
+            ModelObject *o = model.objects[i];
+            if (old.count(o->id().id) != 0)
+                continue;
+            o->name = unique_object_name(name + " piece " + std::to_string(++n), o);
+            list->sync_name_from_model(int(i), -1);
+            made.push_back(object_summary(int(i)));
+        }
+        if (made.empty())
+            throw ToolError("MiniMe did not split it (it may be one piece)");
+        p->set_plater_dirty(true);
+        return {{"split_into", made},
+                {"note", "each piece is its own object, where it was; transform_object moves one to another plate ('plate' = the "
+                         "plate count makes a new plate)"}};
+    }, 120000);
+}
+
+// a part's mesh in object coordinates
+TriangleMesh part_mesh(const ModelVolume *mv)
+{
+    TriangleMesh m = mv->mesh();
+    m.transform(mv->get_matrix());
+    return m;
+}
+
+// A = A op B, with CGAL, then MCUT if CGAL gives up
+TriangleMesh mesh_boolean(const TriangleMesh &a, const TriangleMesh &b, const std::string &op)
+{
+    try {
+        TriangleMesh r = a;
+        if (op == "union")
+            MeshBoolean::cgal::plus(r, b);
+        else if (op == "subtract")
+            MeshBoolean::cgal::minus(r, b);
+        else
+            MeshBoolean::cgal::intersect(r, b);
+        if (!r.empty() || op != "union")
+            return r;
+    } catch (const std::exception &e) {
+        BOOST_LOG_TRIVIAL(warning) << "MiniMe boolean: CGAL failed (" << e.what() << "), trying MCUT";
+    }
+    std::vector<TriangleMesh> out;
+    MeshBoolean::mcut::make_boolean(a, b, out, op == "union" ? "UNION" : op == "subtract" ? "A_NOT_B" : "INTERSECTION");
+    if (out.empty())
+        throw ToolError("the boolean failed on these meshes (repair_object first, or check that they are closed solids)");
+    TriangleMesh r = std::move(out.front());
+    for (size_t i = 1; i < out.size(); ++i)
+        r.merge(out[i]);
+    return r;
+}
+
+// puts a new mesh (object coordinates) into a part, keeping its place in the list, its settings and as much paint as fits
+void replace_part_mesh(ModelVolume *mv, TriangleMesh mesh)
+{
+    // into the part's own coordinates
+    mesh.transform(mv->get_matrix().inverse(), true);
+    its_merge_vertices(mesh.its, true);
+    its_remove_degenerate_faces(mesh.its, true);
+    its_compactify_vertices(mesh.its, true);
+    mesh = TriangleMesh(std::move(mesh.its));
+    if (!mv->set_mesh_keep_paint(std::move(mesh)))
+        throw ToolError("MiniMe could not update the part");
+    mv->calculate_convex_hull();
+    mv->invalidate_convex_hull_2d();
+    mv->set_new_unique_id();
+}
+
+json tool_boolean(const json &args)
+{
+    const std::string op = lower(str(args, "operation", ""));
+    if (op != "union" && op != "subtract" && op != "intersect" && op != "bake_holes")
+        throw ToolError("'operation' is union, subtract, intersect or bake_holes");
+    return on_gui([args, op]() -> json {
+        Plater      *p       = plater();
+        const int    obj_idx = find_object(args);
+        ModelObject *mo      = p->model().objects[obj_idx];
+        close_gizmo();
+        Plater::TakeSnapshot snapshot(p, "Claude: " + op + " in " + mo->name);
+        json changed = json::array();
+        std::vector<int> to_delete;
+        if (op == "bake_holes") {
+            // every negative part is cut out of the solid parts it touches, then removed
+            std::vector<int> negs, solids;
+            for (int vi = 0; vi < int(mo->volumes.size()); ++vi) {
+                if (mo->volumes[vi]->is_negative_volume())
+                    negs.push_back(vi);
+                else if (mo->volumes[vi]->is_model_part())
+                    solids.push_back(vi);
+            }
+            if (negs.empty())
+                throw ToolError("the object has no negative parts to bake");
+            for (int si : solids) {
+                ModelVolume *mv  = mo->volumes[si];
+                TriangleMesh m   = part_mesh(mv);
+                bool         cut = false;
+                for (int ni : negs) {
+                    const TriangleMesh n = part_mesh(mo->volumes[ni]);
+                    if (!m.bounding_box().intersects(n.bounding_box()))
+                        continue;
+                    m   = mesh_boolean(m, n, "subtract");
+                    cut = true;
+                }
+                if (cut) {
+                    if (m.empty())
+                        throw ToolError("the holes would remove all of part '" + mv->name + "'");
+                    replace_part_mesh(mv, std::move(m));
+                    changed.push_back(mv->name);
+                }
+            }
+            to_delete = negs;
+        } else {
+            if (!args.contains("part") || !args.contains("with_part"))
+                throw ToolError("give 'part' (the one that changes) and 'with_part' (the one it is combined with, then removed)");
+            const int ai = find_part(mo, args);
+            const int bi = find_part(mo, args, "with_part");
+            if (ai == bi)
+                throw ToolError("'part' and 'with_part' must be two different parts");
+            ModelVolume *a = mo->volumes[ai];
+            if (!a->is_model_part())
+                throw ToolError("'part' must be a solid part");
+            TriangleMesh r = mesh_boolean(part_mesh(a), part_mesh(mo->volumes[bi]), op);
+            if (r.empty())
+                throw ToolError(op == "intersect" ? "the two parts do not overlap" : "nothing is left of the part");
+            replace_part_mesh(a, std::move(r));
+            changed.push_back(a->name);
+            if (!flag(args, "keep_with_part", false))
+                to_delete.push_back(bi);
+        }
+        // remove the used parts, highest index first
+        std::sort(to_delete.rbegin(), to_delete.rend());
+        json removed = json::array();
+        for (int vi : to_delete) {
+            removed.push_back(mo->volumes[vi]->name);
+            wxGetApp().obj_list()->delete_from_model_and_list(itVolume, obj_idx, vi);
+        }
+        mo->invalidate_bounding_box();
+        mo->ensure_on_bed(false);
+        p->changed_object(obj_idx);
+        wxGetApp().obj_list()->update_info_items(size_t(obj_idx));
+        p->set_plater_dirty(true);
+        return {{"changed_parts", changed}, {"removed_parts", removed}, {"object", mo->name},
+                {"parts", parts_json(obj_idx, mo, plate_of_instance(obj_idx, 0))},
+                {"note", "the result is a real mesh now (exports as STL with it); paint is kept where the surface stayed"}};
+    }, 300000);
+}
+
+// ------------------------------------------------------------------------------------------------ picture -> colour parts
+
+unsigned parse_hex_colour(const std::string &s)
+{
+    std::string h = s;
+    if (!h.empty() && h[0] == '#')
+        h = h.substr(1);
+    if (h.size() < 6 || !std::all_of(h.begin(), h.begin() + 6, [](unsigned char c) { return std::isxdigit(c); }))
+        throw ToolError("colours are #RRGGBB, not '" + s + "'");
+    return unsigned(std::stoul(h.substr(0, 6), nullptr, 16));
+}
+
+std::string hex_colour(unsigned rgb)
+{
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%06X", rgb & 0xFFFFFF);
+    return buf;
+}
+
+json tool_image_to_model(const json &args)
+{
+    const std::string style = lower(str(args, "style", "inlay"));
+    const std::string face  = lower(str(args, "face", "top"));
+    if (style != "inlay" && style != "raised" && style != "flat")
+        throw ToolError("'style' is inlay, raised or flat");
+    if (face != "top" && face != "bottom")
+        throw ToolError("'face' is top or bottom");
+    if (style == "raised" && face == "bottom")
+        throw ToolError("raised colours can only be on the top face (the bottom lies on the plate); use style=inlay for the bottom");
+    MiniMe::PictureOptions o;
+    o.width_mm        = num(args, "width_mm", 0.);
+    o.height_mm       = num(args, "height_mm", 0.);
+    o.max_colours     = int(num(args, "colours", 4));
+    o.drop_background = flag(args, "drop_background", false);
+    o.min_detail_mm   = num(args, "min_detail_mm", 0.3);
+    o.mirror          = face == "bottom";
+    if (args.contains("drop_colours")) {
+        if (!args["drop_colours"].is_array())
+            throw ToolError("'drop_colours' is a list of #RRGGBB");
+        for (const json &c : args["drop_colours"])
+            o.drop_colours.push_back(parse_hex_colour(c.get<std::string>()));
+    }
+    const std::string path = str(args, "path", "");
+    std::string       note;
+    std::vector<MiniMe::ColourArea> areas;
+    try {
+        areas = MiniMe::picture_colour_areas(path, o, note); // heavy: off the GUI thread
+    } catch (const ToolError &) {
+        throw;
+    } catch (const std::exception &e) {
+        throw ToolError(e.what());
+    }
+    return on_gui([args, style, face, areas, note, path]() mutable -> json {
+        Plater *p = plater();
+        // the project's filament colours
+        std::vector<unsigned> fil_rgb;
+        if (const auto *cols = wxGetApp().preset_bundle->project_config.option<ConfigOptionStrings>("filament_colour"))
+            for (const std::string &c : cols->values) {
+                unsigned v = 0x808080;
+                try { v = parse_hex_colour(c); } catch (...) {}
+                fil_rgb.push_back(v);
+            }
+        if (fil_rgb.empty())
+            throw ToolError("the project has no filaments");
+        // each colour area gets a filament: the one given (biggest area first), else the nearest filament colour
+        std::vector<int> given;
+        if (args.contains("filaments")) {
+            if (!args["filaments"].is_array())
+                throw ToolError("'filaments' is a list of filament numbers, biggest colour area first");
+            for (const json &f : args["filaments"])
+                given.push_back(check_filament(f.get<int>(), false));
+        }
+        auto distance = [](unsigned a, unsigned b) {
+            const double dr = double(int((a >> 16) & 0xFF) - int((b >> 16) & 0xFF)), dg = double(int((a >> 8) & 0xFF) - int((b >> 8) & 0xFF)),
+                         db = double(int(a & 0xFF) - int(b & 0xFF));
+            return std::sqrt(dr * dr + dg * dg + db * db);
+        };
+        std::map<int, ExPolygons>  by_fil;
+        std::map<int, std::string> colours_of;
+        std::vector<int>           order;
+        json                       mapping = json::array();
+        for (size_t i = 0; i < areas.size(); ++i) {
+            int f = i < given.size() ? given[i] : 0;
+            if (f == 0) {
+                double best = 1e9;
+                for (size_t k = 0; k < fil_rgb.size(); ++k)
+                    if (const double d = distance(areas[i].rgb, fil_rgb[k]); d < best) {
+                        best = d;
+                        f    = int(k) + 1;
+                    }
+            }
+            append(by_fil[f], areas[i].shape);
+            colours_of[f] += (colours_of[f].empty() ? "" : " + ") + hex_colour(areas[i].rgb);
+            if (std::find(order.begin(), order.end(), f) == order.end())
+                order.push_back(f);
+            mapping.push_back({{"picture_colour", hex_colour(areas[i].rgb)}, {"area_mm2", r2(areas[i].area_mm2)}, {"filament", f},
+                               {"filament_colour", hex_colour(fil_rgb[f - 1])}});
+        }
+        for (auto &[f, s] : by_fil)
+            s = union_ex(s);
+        const int base = args.contains("base_filament") ? check_filament(int(num(args, "base_filament", 1)), false) : order.front();
+        const double thick = num(args, "thickness_mm", 2.);
+        const double layer = num(args, "colour_mm", 0.6);
+        if (thick <= 0. || layer <= 0. || (style == "inlay" && layer >= thick))
+            throw ToolError("'thickness_mm' and 'colour_mm' must be above 0 (and for inlay colour_mm below thickness_mm)");
+
+        close_gizmo();
+        Plater::TakeSnapshot snapshot(p, "Claude: picture to model");
+        const int   pi  = target_plate(args);
+        ExPolygons  all;
+        for (auto &[f, s] : by_fil)
+            append(all, s);
+        // the body: all colours together, with the hairline seams between them sealed (a closing keeps the outline)
+        all = closing_ex(union_ex(all), float(scale_(0.05)));
+        for (ExPolygon &ex : all)
+            ex.holes.erase(std::remove_if(ex.holes.begin(), ex.holes.end(), [](const Polygon &h) { return std::abs(h.area()) < scale_(0.2) * scale_(0.2); }),
+                           ex.holes.end());
+        const BoundingBox ab  = get_extents(all);
+        const Vec2d       at  = spot_on_plate(args, pi, unscale(ab.size()));
+        const Point       mov = Point(scaled(at.x()), scaled(at.y())) - ab.center();
+        auto placed = [&mov](ExPolygons s) {
+            for (ExPolygon &ex : s)
+                ex.translate(mov);
+            return s;
+        };
+        std::vector<NewPart> parts;
+        auto name_of = [&](int f) { return "filament " + std::to_string(f) + " (" + colours_of[f] + ")"; };
+        if (style == "flat") {
+            for (int f : order)
+                parts.push_back({extrude_outlines(placed(by_fil[f]), 0., thick), name_of(f), f});
+        } else if (style == "raised") {
+            parts.push_back({extrude_outlines(placed(all), 0., thick), "body", base});
+            for (int f : order)
+                if (f != base)
+                    parts.push_back({extrude_outlines(placed(by_fil[f]), thick, thick + layer), name_of(f), f});
+        } else {
+            // inlay: the colours fill the face's top (or bottom) colour_mm, the rest is the body in the base filament
+            const double body0 = face == "top" ? 0. : layer, body1 = face == "top" ? thick - layer : thick;
+            const double band0 = face == "top" ? thick - layer : 0., band1 = face == "top" ? thick : layer;
+            parts.push_back({extrude_outlines(placed(all), body0, body1), "body", base});
+            for (int f : order)
+                parts.push_back({extrude_outlines(placed(by_fil[f]), band0, band1), name_of(f), f});
+        }
+        const std::string name = str(args, "name", boost::filesystem::path(path).stem().string());
+        const int         idx  = add_new_object(name, std::move(parts));
+        json j = object_summary(idx);
+        j["style"]           = style;
+        j["face"]            = face;
+        j["colours"]         = mapping;
+        j["picture"]         = note;
+        j["parts"]           = parts_json(idx, p->model().objects[idx], plate_of_instance(idx, 0));
+        j["note"] = std::string("one part per filament; slice + layers to count filament changes. ") +
+                    (face == "bottom" ? "The face is printed face down, mirrored, so it reads right when the piece is turned over. " : "") +
+                    "Colours that should be the same filament: give 'filaments'. Fewer changes: style=raised (one change per colour) "
+                    "or colours=2.";
+        return j;
+    }, 180000);
 }
 
 json tool_repair(const json &args)
@@ -1315,8 +2096,10 @@ json tool_get_scene(const json &)
                            "printable_area_on_plate_mm says where the printable area is), z is the height above the plate";
         j["how_filaments_work"] = "A part prints with its own filament (or the object's) where it is not painted; painted triangles print "
                                   "with the painted filament through the paint depth; an object's inside_filament (interior_filament setting) "
-                                  "overrides both deeper than interior_skin_layers below top / above bottom surfaces. Use the layers tool after "
-                                  "slicing to see which filaments each layer really prints.";
+                                  "overrides both deeper than interior_skin_layers below top / above bottom surfaces. Where solid parts "
+                                  "overlap, the later part (higher index) wins; with enable_order_independent_overlap_carving on, the part "
+                                  "with the smaller box wins. Negative parts always cut. Use the layers tool after slicing to see which "
+                                  "filaments each layer really prints.";
         return j;
     });
 }
@@ -1740,16 +2523,20 @@ json tool_transform_object(const json &args)
             if (inst->get_scaling_factor().minCoeff() <= 0.)
                 throw ToolError("scale must be above 0");
         }
-        if (args.contains("center_on_plate_mm")) {
-            const json &c = args["center_on_plate_mm"];
-            if (!c.is_array() || c.size() != 2)
-                throw ToolError("'center_on_plate_mm' is [x, y] on the plate");
-            int pi = args.contains("plate") ? plate_arg(args) : plate_of_instance(obj_idx, inst_idx);
-            const Vec2d       o  = plate_origin(pi);
+        if (args.contains("name")) {
+            mo->name = unique_object_name(str(args, "name", mo->name), mo);
+            wxGetApp().obj_list()->sync_name_from_model(obj_idx, -1);
+        }
+        const bool other_plate = args.contains("plate") && !args["plate"].is_null() &&
+                                 (!args["plate"].is_number_integer() || args["plate"].get<int>() != plate_of_instance(obj_idx, inst_idx));
+        if (args.contains("center_on_plate_mm") || other_plate) {
+            // on this plate (the plate count makes a new one): at [x, y], else its middle or the nearest free spot
+            const int pi = args.contains("plate") && !args["plate"].is_null() ? target_plate(args) : plate_of_instance(obj_idx, inst_idx);
             const BoundingBoxf3 bb = mo->instance_bounding_box(inst_idx);
+            const Vec2d         at = spot_on_plate(args, pi, Vec2d(bb.size().x(), bb.size().y()));
             Vec3d off = inst->get_offset();
-            off.x() += o.x() + c[0].get<double>() - bb.center().x();
-            off.y() += o.y() + c[1].get<double>() - bb.center().y();
+            off.x() += at.x() - bb.center().x();
+            off.y() += at.y() - bb.center().y();
             inst->set_offset(off);
         }
         if (args.contains("move_by_mm")) {
@@ -2064,8 +2851,15 @@ json tool_add_model(const json &args)
         const size_t before = p->model().objects.size();
         p->load_files(std::vector<std::string>{path}, LoadStrategy::LoadModel);
         json added = json::array();
-        for (size_t i = before; i < p->model().objects.size(); ++i)
-            added.push_back({{"index", i}, {"name", p->model().objects[i]->name}});
+        for (size_t i = before; i < p->model().objects.size(); ++i) {
+            ModelObject *mo = p->model().objects[i];
+            // the same file twice: "part.stl 2", so that each answers to its own name
+            if (const std::string n = unique_object_name(mo->name, mo); n != mo->name) {
+                mo->name = n;
+                wxGetApp().obj_list()->sync_name_from_model(int(i), -1);
+            }
+            added.push_back({{"index", i}, {"name", mo->name}});
+        }
         if (added.empty())
             throw ToolError("MiniMe did not load the file (see its notifications)");
         return {{"added", added}};
@@ -2400,7 +3194,7 @@ json tool_duplicate_object(const json &args)
         for (ModelVolume *mv : dst->volumes)
             if (mv->is_model_part())
                 mv->ensure_part_guid(true);
-        dst->name = str(args, "name", mo->name + " copy");
+        dst->name = unique_object_name(str(args, "name", mo->name + " copy"), dst);
         const Vec3d d(target.x() - bb.center().x(), target.y() - bb.center().y(), 0.);
         for (ModelInstance *inst : dst->instances)
             inst->set_offset(inst->get_offset() + d);
@@ -3396,12 +4190,14 @@ const std::vector<Tool> &tools()
                 "values": {"type": "object", "description": "setting key -> value, e.g. {\"enable_support\": true, \"support_type\": \"tree(auto)\"}"},
                 "object": $OBJ}, "required": ["values"]})J",
             tool_set_settings);
-        add("transform_object", "Moves, turns or scales an object instance (one undo step). It is then dropped onto the plate.",
+        add("transform_object", "Moves, turns, scales or renames an object instance, also onto another plate or a new one (one undo step). It is "
+            "then dropped onto the plate.",
             R"J({"type": "object", "properties": {
                 "object": $OBJ,
                 "instance": {"type": "integer"},
                 "center_on_plate_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y]: put the middle of the object here"},
-                "plate": {"type": "integer", "description": "with center_on_plate_mm: on this plate"},
+                "plate": {"type": "integer", "description": "move it to this plate (the plate count = a new plate): at center_on_plate_mm, else the plate's middle or the nearest free spot"},
+                "name": {"type": "string", "description": "rename the object (made unique)"},
                 "move_by_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y] or [x, y, z]"},
                 "rotation_deg": {"type": "array", "items": {"type": "number"}, "description": "absolute [x, y, z] rotation"},
                 "rotate_z_by_deg": {"type": "number"},
@@ -3542,19 +4338,26 @@ const std::vector<Tool> &tools()
             tool_copy_parts);
         add("add_part",
             "Adds a part (or a modifier or a negative part) to an object at an exact place (one undo step): a box, a rounded box, a "
-            "cylinder, a slab with the outline of an object or part at a height (optionally inset), or an .stl/.obj file. Give it a "
+            "cylinder, a tube (ring), a cone, a sphere, a polygon (any flat outline), text in a font (raised, or engraved as a negative "
+            "part), a slab with the outline of an object or part at a height (optionally inset), or an .stl/.obj file. Give it a "
             "filament. Use this to make a core, a plate or a backing in another color instead of writing files. With 'parts', adds "
             "several in one undo step (e.g. boxes, pins and their holes).",
             R"J({"type": "object", "properties": {"object": $OBJ,
-                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "outline", "file"]},
+                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "outline", "file"]},
                 "type": {"type": "string", "enum": ["part", "modifier", "negative"]},
-                "size_mm": {"type": "array", "items": {"type": "number"}, "description": "box/rounded_box: [x, y, z]; cylinder: [diameter, height]"},
+                "size_mm": {"type": "array", "items": {"type": "number"}, "description": "box/rounded_box: [x, y, z]; cylinder: [diameter, height]; tube (a ring, e.g. a keyring loop): [outer d, inner d, height]; cone: [bottom d, top d (0 = point), height]; sphere: [d]"},
+                "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "polygon: [[x, y], ...] corners around (0, 0) - any flat outline, then height_mm thick"},
+                "text": {"type": "string", "description": "text: the letters (a line break for more lines)"},
+                "font": {"type": "string", "description": "text: font name (list_fonts) or a .ttf/.otf file; default a bold sans font"},
+                "text_height_mm": {"type": "number", "description": "text: height of the whole text block (default 8)"},
+                "rotate_deg": {"type": "number", "description": "turn the shape about its middle, around z"},
+                "mirror": {"type": "boolean", "description": "flip left-right (text or a logo on a face printed face down)"},
                 "corner_radius_mm": {"type": "number", "description": "rounded_box corners"},
                 "outline_of": {"type": ["integer", "string"], "description": "outline: the object to take the outline from (default: this object)"},
                 "outline_part": {"type": ["integer", "string"], "description": "outline: only this part of it"},
                 "outline_at_z_mm": {"type": "number", "description": "outline: the height to take it at (default: the middle of the part, or of the object)"},
                 "inset_mm": {"type": "number", "description": "outline: shrink it by this much (negative grows it)"},
-                "height_mm": {"type": "number", "description": "outline: thickness of the slab"},
+                "height_mm": {"type": "number", "description": "outline, polygon, text: thickness"},
                 "path": {"type": "string", "description": "file: an .stl or .obj"},
                 "center_on_plate_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y]; default the object's middle (outline: where it is)"},
                 "bottom_z_mm": {"type": "number", "description": "height of its bottom, default 0"},
@@ -3562,6 +4365,80 @@ const std::vector<Tool> &tools()
                 "name": {"type": "string"},
                 "parts": {"type": "array", "items": {"type": "object"}, "description": "several parts in one undo step: each item has the fields of one part; fields given outside 'parts' apply to all"}}, "required": ["object"]})J",
             tool_add_part);
+        add("create_object",
+            "Makes a new object from a shape (one undo step): the same shapes as add_part (box, rounded box, cylinder, tube, cone, "
+            "sphere, polygon, text, file...) on a plate (the plate count = a new plate), at center_on_plate_mm or the plate's middle / "
+            "nearest free spot. Then add_part adds more shapes, holes and text to it.",
+            R"J({"type": "object", "properties": {
+                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "outline", "file"]},
+                "size_mm": {"type": "array", "items": {"type": "number"}, "description": "as add_part"},
+                "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "polygon: [[x, y], ...] around (0, 0)"},
+                "height_mm": {"type": "number", "description": "polygon, text, outline: thickness"},
+                "corner_radius_mm": {"type": "number"},
+                "text": {"type": "string"}, "font": {"type": "string"}, "text_height_mm": {"type": "number"},
+                "outline_of": {"type": ["integer", "string"]}, "outline_part": {"type": ["integer", "string"]}, "outline_at_z_mm": {"type": "number"}, "inset_mm": {"type": "number"},
+                "path": {"type": "string", "description": "file: an .stl or .obj"},
+                "rotate_deg": {"type": "number"}, "mirror": {"type": "boolean"},
+                "plate": {"type": "integer"},
+                "center_on_plate_mm": {"type": "array", "items": {"type": "number"}},
+                "filament": {"type": "integer"},
+                "name": {"type": "string"}}, "required": ["shape"]})J",
+            tool_create_object);
+        add("image_to_model",
+            "Turns a picture (.png .jpg .bmp .webp .tif) or an .svg into a flat multi-color object, one part per filament (one undo "
+            "step): a photo or drawing is reduced to 'colours' colours, each matched to the nearest project filament colour (or "
+            "'filaments' in order, biggest area first). Styles: inlay = the colours fill the face's top (or bottom, face=bottom, "
+            "printed face down and mirrored) colour_mm over a body in the base filament; raised = the colours stand colour_mm on top "
+            "of a flat body (fewest filament changes); flat = every colour the full thickness. Use drop_background or drop_colours "
+            "to leave out a background. Badges, logos, signs, coasters, keychains.",
+            R"J({"type": "object", "properties": {
+                "path": {"type": "string", "description": "full path of the picture or SVG"},
+                "width_mm": {"type": "number"}, "height_mm": {"type": "number", "description": "give one of the two; the other keeps the proportions"},
+                "style": {"type": "string", "enum": ["inlay", "raised", "flat"]},
+                "face": {"type": "string", "enum": ["top", "bottom"], "description": "where the picture shows; bottom prints face down (smooth, mirrored)"},
+                "thickness_mm": {"type": "number", "description": "the body, default 2"},
+                "colour_mm": {"type": "number", "description": "thickness of the colour layer, default 0.6"},
+                "colours": {"type": "integer", "description": "pictures: reduce to this many colours (default 4; SVG keeps its own)"},
+                "filaments": {"type": "array", "items": {"type": "integer"}, "description": "filament per colour, biggest area first (default: nearest colour)"},
+                "base_filament": {"type": "integer", "description": "inlay/raised body; default the biggest colour's"},
+                "drop_colours": {"type": "array", "items": {"type": "string"}, "description": "#RRGGBB colours that become empty space"},
+                "drop_background": {"type": "boolean", "description": "leave out the colour along the picture's border"},
+                "min_detail_mm": {"type": "number", "description": "leave out specks, thin lines and holes thinner than this (default 0.3)"},
+                "plate": {"type": "integer"}, "center_on_plate_mm": {"type": "array", "items": {"type": "number"}}, "name": {"type": "string"}},
+                "required": ["path"]})J",
+            tool_image_to_model);
+        add("split_object",
+            "Splits an object whose mesh has separate pieces (one undo step): to=objects makes each piece its own object where it was "
+            "(then transform_object puts them on plates); to=parts keeps one object with each piece as its own part (to give them "
+            "filaments).",
+            R"J({"type": "object", "properties": {"object": $OBJ,
+                "to": {"type": "string", "enum": ["objects", "parts"]},
+                "part": {"type": ["integer", "string"], "description": "to=parts: the part to split, if the object has several"}}, "required": ["object"]})J",
+            tool_split_object);
+        add("boolean",
+            "Combines parts of one object into a real mesh (one undo step): union joins 'with_part' into 'part', subtract cuts it out "
+            "of 'part', intersect keeps only where they overlap ('with_part' is removed unless keep_with_part); bake_holes cuts every "
+            "negative part out of the solid parts and removes the negative parts (so an exported STL has the holes).",
+            R"J({"type": "object", "properties": {"object": $OBJ,
+                "operation": {"type": "string", "enum": ["union", "subtract", "intersect", "bake_holes"]},
+                "part": {"type": ["integer", "string"], "description": "the part that changes"},
+                "with_part": {"type": ["integer", "string"], "description": "the part it is combined with"},
+                "keep_with_part": {"type": "boolean"}}, "required": ["object", "operation"]})J",
+            tool_boolean);
+        add("plates", "Lists the plates and their objects, adds a plate, or deletes one (one undo step). Deleting a plate with objects "
+            "needs delete_objects=true; the plates after it move down one number.",
+            R"J({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "add", "delete"]},
+                "plate": {"type": "integer"}, "delete_objects": {"type": "boolean"}}, "required": ["action"]})J",
+            tool_plates);
+        add("add_filament",
+            "Adds a filament slot to the project (as the sidebar's + does), with a colour and optionally a filament preset (default: "
+            "like the last one). Use it when a design needs more colours than the project has.",
+            R"J({"type": "object", "properties": {"colour": {"type": "string", "description": "#RRGGBB"},
+                "preset": {"type": "string", "description": "filament preset name, e.g. 'Bambu PLA Basic @BBL A1'"}}})J",
+            tool_add_filament);
+        add("list_fonts", "Fonts on this computer for text (add_part / create_object shape=text).",
+            R"J({"type": "object", "properties": {"query": {"type": "string", "description": "part of the name, e.g. 'bold' or 'impact'"}, "limit": {"type": "integer"}}})J",
+            tool_list_fonts);
         add("paint_color",
             "Color paint on an object's surface (one undo step). mode=set paints whole triangles chosen by a rule (which way they face, "
             "height range, box on the plate, one part) with a filament, or erases paint with filament 0 (the part then prints in its own "
@@ -3708,11 +4585,18 @@ const char *INSTRUCTIONS =
     "- Settings: find_settings, get_settings, set_settings (whole project, or one object's overrides). Inside filament: set the "
     "object's interior_filament and interior_skin_layers - everything deeper than that many layers below top / above bottom "
     "surfaces prints in one filament, over paint and parts, so colors stay on the outer layers (fewer filament changes).\n"
-    "- Objects: transform_object (move, turn, scale, move to another plate; objects always stand on the plate), duplicate_object "
-    "(a full copy, on any plate: keep the current version and try a new one on the copy), mirror (an object or one part), "
-    "add_model (.stl/.obj), delete, assemble_objects (join objects into one, keeping places), select_plate, repair_object.\n"
-    "- Parts inside an object: move_part (any height; resize), set_filament, delete, add_part: box, rounded box, cylinder, a slab "
-    "with the outline of an object or part at a height (inset or grown), or a file, as a part (adds material, with its own filament), "
+    "- Objects: transform_object (move, turn, scale, rename, move to another plate or a new one; objects always stand on the "
+    "plate), duplicate_object (a full copy, on any plate: keep the current version and try a new one on the copy), mirror (an "
+    "object or one part), add_model (.stl/.obj), create_object (a new object from a shape or text), split_object (a mesh with "
+    "separate pieces into objects or parts), delete, assemble_objects (join objects into one, keeping places), select_plate, "
+    "plates (list, add, delete plates), repair_object. Object names are unique: use the name the tool answers with.\n"
+    "- Modeling: add_part / create_object shapes: box, rounded box, cylinder, tube (ring: keyring loops, spacers), cone, sphere, "
+    "polygon (any flat outline from corners), text in any installed font (list_fonts; raised, or engraved as a negative part; "
+    "mirror=true on a face printed face down). boolean makes parts into real meshes: union, subtract, intersect, bake_holes. "
+    "image_to_model turns a picture or SVG into a flat multi-color object, one part per filament (inlay, raised or flat; face "
+    "top or bottom) - use it for badges, logos and signs instead of writing scripts.\n"
+    "- Parts inside an object: move_part (any height; resize), set_filament, delete, add_part: a shape (above), a slab with the "
+    "outline of an object or part at a height (inset or grown), or a file, as a part (adds material, with its own filament), "
     "a negative part (SUBTRACTS its shape: holes, slots, cable cuts, flattening a face) or a modifier (other settings inside it). "
     "add_part with 'parts' adds many in one undo step; delete with 'parts' removes many. copy_parts copies parts within an object "
     "or into another one, mirrored and/or moved: use it to make two sides match exactly. Glue-together pieces: negative cylinders "
@@ -3727,7 +4611,7 @@ const char *INSTRUCTIONS =
     "- Height ranges: height_range gives a band of an object's height its own layer height or other settings (thick layers in a "
     "hidden body, thin ones at the details). Objects printed side by side need the same ranges to change filament on the same layers.\n"
     "- Filament colours: set_filament_colour gives a filament slot its colour (solid, translucent #RRGGBBAA, gradient, multi-color, "
-    "glow), e.g. to match a picture; mix_filaments adds a mixed filament (alternating layers of two or more filaments).\n"
+    "glow), e.g. to match a picture; add_filament adds a filament slot; mix_filaments adds a mixed filament (alternating layers of two or more filaments).\n"
     "- Pauses: layer_gcode adds a pause (to insert magnets, nuts...) or custom G-code before a layer, lists and removes them.\n"
     "- Printer: set_printer switches to any brand's printer (or lists them); get_scene says which printer is used. Printers "
     "that are not Bambu Lab print from a G-code file (USB stick / SD card), or over the network once the user set its address.\n"
@@ -4032,7 +4916,8 @@ void ClaudeBridge::apply_preference()
     AppConfig *config = wxGetApp().app_config;
     // a second MiniMe (e.g. a test copy next to the user's) takes another port: MINIME_BRIDGE_PORT=13710
     if (const char *env = std::getenv("MINIME_BRIDGE_PORT"); env != nullptr && std::atoi(env) > 0) {
-        if (s_chat_needs || (config != nullptr && config->get_bool(CONFIG_KEY)))
+        // a test copy (MINIME_BRIDGE_TEST) always answers, whatever its data folder says
+        if (s_chat_needs || std::getenv("MINIME_BRIDGE_TEST") != nullptr || (config != nullptr && config->get_bool(CONFIG_KEY)))
             start(std::atoi(env));
         else
             stop();

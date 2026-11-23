@@ -108,7 +108,8 @@ bool newer_version(const std::string &a, const std::string &b)
     return parts(a) > parts(b);
 }
 
-// Claude Code's program: the user's choice, then PATH, then the copy that comes with the Claude desktop app.
+// Claude Code's program: the user's choice, then PATH, then the copy that comes with the Claude desktop app, the native
+// installer's, npm's (Windows), and the VS Code extension's.
 fs::path find_claude()
 {
     boost::system::error_code ec;
@@ -161,6 +162,34 @@ fs::path find_claude()
     for (const fs::path &p : {home_dir() / ".local" / "bin" / exe_name, home_dir() / ".claude" / "local" / exe_name})
         if (fs::is_regular_file(p, ec))
             return p;
+#ifdef _WIN32
+    // Claude Code installed with npm: PATH has only claude.cmd / claude.ps1, the program is in the package
+    if (!env_var("APPDATA").empty()) {
+        const fs::path npm = path_of(env_var("APPDATA")) / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / exe_name;
+        if (fs::is_regular_file(npm, ec))
+            return npm;
+    }
+#endif
+    // the copy that comes with the Claude Code extension for VS Code:
+    // ~/.vscode/extensions/anthropic.claude-code-<version>-<platform>/resources/native-binary/claude(.exe)
+    {
+        const fs::path    ext_root = home_dir() / ".vscode" / "extensions";
+        const std::string prefix   = "anthropic.claude-code-";
+        for (fs::directory_iterator e(ext_root, ec), end; !ec && e != end; e.increment(ec)) {
+            const std::string name = e->path().filename().string();
+            if (name.rfind(prefix, 0) != 0)
+                continue;
+            std::string version = name.substr(prefix.size());
+            version             = version.substr(0, version.find('-'));
+            const fs::path exe  = e->path() / "resources" / "native-binary" / exe_name;
+            if (fs::is_regular_file(exe, ec) && (best.empty() || newer_version(version, best_version))) {
+                best         = exe;
+                best_version = version;
+            }
+        }
+        if (!best.empty())
+            return best;
+    }
     return {};
 }
 

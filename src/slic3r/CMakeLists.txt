@@ -443,6 +443,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/MiniMePricing.cpp
     GUI/MiniMeWatchdog.hpp
     GUI/MiniMeWatchdog.cpp
+    GUI/MiniMeShapes.hpp
+    GUI/MiniMeShapes.cpp
     Config/Snapshot.cpp
     Config/Snapshot.hpp
     Config/Version.cpp

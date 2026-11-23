@@ -1282,7 +1282,10 @@ void MainFrame::update_title()
     // that is already shown: in the custom topbar on Windows, and in the native window title
     // on macOS/Linux (both set by Plater::priv::set_project_name).
     const wxString name  = m_plater->get_project_name();
-    const wxString title = (m_plater->is_project_dirty() && !name.IsEmpty()) ? ("* " + name) : name;
+    wxString title = (m_plater->is_project_dirty() && !name.IsEmpty()) ? ("* " + name) : name;
+    // SliceOfMe: a test copy started for the Claude bridge's tests says so, so it is not taken for the user's MiniMe
+    if (std::getenv("MINIME_BRIDGE_TEST") != nullptr)
+        title = "[TEST COPY - do not use] " + title;
     if (title == m_title_cache)
         return;
     m_title_cache = title;
