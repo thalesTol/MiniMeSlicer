@@ -928,6 +928,31 @@ json tool_move_part(const json &args)
 
 json tool_delete(const json &args)
 {
+    if (args.contains("objects")) {
+        // several whole objects in one step
+        if (!args["objects"].is_array() || args["objects"].empty())
+            throw ToolError("'objects' is a list of objects (index or name)");
+        return on_gui([args]() -> json {
+            Plater          *p = plater();
+            std::vector<int> idxs;
+            for (const json &o : args["objects"]) {
+                const int idx = find_object(json{{"object", o}});
+                if (std::find(idxs.begin(), idxs.end(), idx) == idxs.end())
+                    idxs.push_back(idx);
+            }
+            close_gizmo();
+            Plater::TakeSnapshot       snapshot(p, "Claude: delete objects");
+            json                       names = json::array();
+            std::vector<ItemForDelete> items;
+            for (int idx : idxs) {
+                names.push_back(p->model().objects[idx]->name);
+                items.emplace_back(itObject, idx, -1);
+            }
+            wxGetApp().obj_list()->delete_from_model_and_list(items);
+            p->set_plater_dirty(true);
+            return {{"deleted_objects", names}, {"objects_left", p->model().objects.size()}};
+        }, 120000);
+    }
     return on_gui([args]() -> json {
         Plater      *p       = plater();
         const int    obj_idx = find_object(args);
@@ -1386,6 +1411,22 @@ json tool_add_part(const json &args)
 
 // ------------------------------------------------------------------------------------------------ new objects, plates
 
+// MiniMe adds no plate while it slices in the background (that is what keeps the preview safe): when a tool is about to make a
+// new plate, wait here, off the GUI thread, until the slice is done (at most 'seconds')
+void wait_while_slicing(const json &args, bool always = false)
+{
+    const bool wants_new_plate = always || (args.contains("plate") && args["plate"].is_number_integer() &&
+                                            on_gui([]() -> json { return plater()->get_partplate_list().get_plate_count(); }).get<int>() ==
+                                                args["plate"].get<int>());
+    if (!wants_new_plate)
+        return;
+    for (int waited = 0; waited < 60000; waited += 250) {
+        if (!on_gui([]() -> json { return plater()->is_background_process_slicing(); }).get<bool>())
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
+
 // the plate a new object goes to: 'plate' (the plate count = a new plate), else the current one
 int target_plate(const json &args)
 {
@@ -1476,6 +1517,7 @@ json object_summary(int idx)
 
 json tool_create_object(const json &args)
 {
+    wait_while_slicing(args);
     return on_gui([args]() -> json {
         Plater *p = plater();
         close_gizmo();
@@ -1521,6 +1563,102 @@ json tool_add_filament(const json &args)
     });
 }
 
+// the filament settings people change most, shown by filament_profile get
+const std::vector<std::string> &filament_profile_keys()
+{
+    static const std::vector<std::string> keys = {
+        "filament_type", "filament_vendor", "nozzle_temperature_initial_layer", "nozzle_temperature", "nozzle_temperature_range_low",
+        "nozzle_temperature_range_high", "textured_plate_temp_initial_layer", "textured_plate_temp", "hot_plate_temp_initial_layer",
+        "hot_plate_temp", "cool_plate_temp_initial_layer", "cool_plate_temp", "eng_plate_temp_initial_layer", "eng_plate_temp",
+        "filament_flow_ratio", "filament_max_volumetric_speed", "filament_density", "filament_cost", "filament_diameter",
+        "enable_pressure_advance", "pressure_advance", "fan_min_speed", "fan_max_speed", "slow_down_layer_time", "slow_down_min_speed",
+        "filament_retraction_length", "filament_retraction_speed", "filament_z_hop", "filament_z_hop_types", "filament_wipe",
+        "temperature_vitrification", "filament_minimal_purge_on_wipe_tower"};
+    return keys;
+}
+
+static std::string unsaved_settings_text(); // below, with set_printer
+
+json tool_filament_profile(const json &args)
+{
+    const std::string action = lower(str(args, "action", "get"));
+    if (action != "get" && action != "save")
+        throw ToolError("'action' is get or save");
+    return on_gui([args, action]() -> json {
+        PresetBundle     *pb   = wxGetApp().preset_bundle;
+        PresetCollection &fc   = pb->filaments;
+        const int         slot = check_filament(int(num(args, "filament", 1)), false);
+        if (action == "get") {
+            const std::string name = str(args, "preset", pb->filament_presets[slot - 1]);
+            const Preset     *pr   = fc.find_preset(name, false);
+            if (pr == nullptr)
+                throw ToolError("no filament preset called '" + name + "'");
+            std::vector<std::string> keys = filament_profile_keys();
+            if (args.contains("keys") && args["keys"].is_array())
+                keys = args["keys"].get<std::vector<std::string>>();
+            json values = json::object();
+            for (const std::string &k : keys)
+                if (pr->config.has(k))
+                    values[k] = pr->config.opt_serialize(k);
+            return {{"filament", slot}, {"preset", pr->name}, {"system_preset", pr->is_system}, {"inherits", pr->inherits()}, {"values", values},
+                    {"note", "save makes a profile of your own from this one with other values, and puts it in the slot"}};
+        }
+        // save: a user filament profile from a base one with these values, put in the slot
+        const std::string new_name = str(args, "name", "");
+        if (new_name.empty())
+            throw ToolError("give the new profile's 'name', e.g. 'Multifila PLA @BBL A1'");
+        if (const Preset *existing = fc.find_preset(new_name, false); existing != nullptr && (existing->is_system || existing->is_default))
+            throw ToolError("'" + new_name + "' is a system profile; give your own profile another name");
+        if (wxGetApp().has_current_preset_changes())
+            throw ToolError("there are unsaved setting changes in MiniMe (" + unsaved_settings_text() +
+                            "); ask the user to save or discard them first, so they are not lost");
+        const std::string base_name = str(args, "from", pb->filament_presets[slot - 1]);
+        const Preset     *base      = fc.find_preset(base_name, false);
+        if (base == nullptr)
+            throw ToolError("no filament preset called '" + base_name + "'");
+        // check every value before changing anything
+        DynamicPrintConfig cfg = base->config;
+        json               changed = json::object();
+        if (args.contains("values")) {
+            if (!args["values"].is_object())
+                throw ToolError("'values' is {setting: value}");
+            for (auto &[k, v] : args["values"].items()) {
+                if (!cfg.has(k))
+                    throw ToolError("'" + k + "' is not a filament setting (filament_profile get lists the usual ones)");
+                const std::string text = v.is_string() ? v.get<std::string>() : v.is_boolean() ? (v.get<bool>() ? "1" : "0") : v.dump();
+                ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
+                try {
+                    cfg.set_deserialize(k, text, ctx);
+                } catch (const std::exception &e) {
+                    throw ToolError("'" + k + "' = " + text + ": " + e.what());
+                }
+                changed[k] = cfg.opt_serialize(k);
+            }
+        }
+        close_gizmo();
+        const std::string shown = fc.get_edited_preset().name;
+        // as the filament tab's Save as: the base becomes the edited preset, gets the values, is saved under the new name
+        fc.select_preset_by_name(base->name, true);
+        fc.get_edited_preset().config.apply(cfg);
+        fc.save_current_preset(new_name, false, false);
+        pb->update_compatible(PresetSelectCompatibleType::Never);
+        if (fc.find_preset(new_name, false) == nullptr)
+            throw ToolError("MiniMe did not save the profile");
+        pb->set_filament_preset(slot - 1, new_name);
+        plater()->on_filament_change(size_t(slot - 1));
+        // the filament settings tab shows the first slot's filament again
+        if (Tab *tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT))
+            tab->select_preset(pb->filament_presets[0]);
+        plater()->sidebar().update_presets(Preset::TYPE_FILAMENT);
+        plater()->on_config_change(pb->full_config());
+        plater()->update_project_dirty_from_presets();
+        pb->export_selections(*wxGetApp().app_config);
+        (void) shown;
+        return {{"filament", slot}, {"saved_profile", new_name}, {"based_on", base->name}, {"changed", changed},
+                {"note", "a profile of the user's own (it shows under user presets, also in other projects); slice again to use it"}};
+    });
+}
+
 json tool_list_fonts(const json &args)
 {
     const std::vector<std::string> names = MiniMe::font_names(str(args, "query", ""), size_t(std::clamp(int(num(args, "limit", 60)), 1, 500)));
@@ -1530,6 +1668,9 @@ json tool_list_fonts(const json &args)
 json tool_plates(const json &args)
 {
     const std::string action = lower(str(args, "action", "list"));
+    // a plate deleted while MiniMe slices it leaves MiniMe "slicing" for ever (no more plates can be added): wait for the slice
+    if (action == "add" || action == "delete")
+        wait_while_slicing(args, true);
     return on_gui([args, action]() -> json {
         Plater        *p      = plater();
         PartPlateList &plates = p->get_partplate_list();
@@ -1571,11 +1712,19 @@ json tool_plates(const json &args)
                 throw ToolError("plate " + std::to_string(pi) + " has " + std::to_string(on_it.size()) +
                                 " object(s); move them away first, or give delete_objects=true to delete them with the plate");
             Plater::TakeSnapshot snapshot(p, "Claude: delete plate");
+            // The preview draws the current plate's slice result, which dies with the plate: show the Prepare view and make
+            // a plate that stays current first (deleting the plate shown in the preview crashed MiniMe).
+            if (MainFrame *frame = wxGetApp().mainframe)
+                frame->select_tab(size_t(MainFrame::tp3DEditor));
+            p->select_plate(pi == 0 ? 1 : 0);
             json gone = json::array();
-            for (auto it = on_it.rbegin(); it != on_it.rend(); ++it) {
-                gone.push_back(p->model().objects[*it]->name);
-                wxGetApp().obj_list()->delete_from_model_and_list(itObject, *it, -1);
+            std::vector<ItemForDelete> items;
+            for (int oi : on_it) {
+                gone.push_back(p->model().objects[oi]->name);
+                items.emplace_back(itObject, oi, -1);
             }
+            if (!items.empty())
+                wxGetApp().obj_list()->delete_from_model_and_list(items);
             if (p->delete_plate(pi) < 0)
                 throw ToolError("MiniMe did not delete the plate");
             p->set_plater_dirty(true);
@@ -1586,7 +1735,27 @@ json tool_plates(const json &args)
             j["note"] = "the plates after it moved down one number";
             return j;
         }
-        throw ToolError("'action' is list, add or delete");
+        if (action == "prime_tower") {
+            // moves a plate's prime tower: its front left corner on the plate, as dragging it does
+            const int pi = plate_arg(args);
+            if (!args.contains("corner_on_plate_mm") || !args["corner_on_plate_mm"].is_array() || args["corner_on_plate_mm"].size() != 2)
+                throw ToolError("give 'corner_on_plate_mm' [x, y], the prime tower's front left corner on the plate");
+            const double       x    = args["corner_on_plate_mm"][0].get<double>(), y = args["corner_on_plate_mm"][1].get<double>();
+            DynamicConfig     &proj = wxGetApp().preset_bundle->project_config;
+            ConfigOptionFloats *tx  = proj.option<ConfigOptionFloats>("wipe_tower_x", true);
+            ConfigOptionFloats *ty  = proj.option<ConfigOptionFloats>("wipe_tower_y", true);
+            Plater::TakeSnapshot snapshot(p, "Claude: move prime tower");
+            const ConfigOptionFloat ox(x), oy(y);
+            tx->set_at(&ox, pi, 0);
+            ty->set_at(&oy, pi, 0);
+            plates.get_plate(pi)->update_slice_result_valid_state(false);
+            p->on_config_change(wxGetApp().preset_bundle->full_config());
+            p->update();
+            p->set_plater_dirty(true);
+            return {{"plate", pi}, {"prime_tower_corner_on_plate_mm", json::array({r2(tx->get_at(pi)), r2(ty->get_at(pi))})},
+                    {"note", "slice again; get_scene shows the box it takes after slicing"}};
+        }
+        throw ToolError("'action' is list, add, delete or prime_tower");
     });
 }
 
@@ -1826,6 +1995,7 @@ json tool_image_to_model(const json &args)
             o.drop_colours.push_back(parse_hex_colour(c.get<std::string>()));
     }
     const std::string path = str(args, "path", "");
+    wait_while_slicing(args);
     std::string       note;
     std::vector<MiniMe::ColourArea> areas;
     try {
@@ -2017,6 +2187,31 @@ json tool_get_scene(const json &)
             for (const auto &oi : plate->get_obj_and_inst_set())
                 objs.push_back(json::array({oi.first, oi.second}));
             jp["object_instances"] = objs;
+            // the prime tower: where it is set (its front left corner) and, after slicing, the box it really takes
+            {
+                const DynamicPrintConfig full = wxGetApp().preset_bundle->full_config();
+                const DynamicPrintConfig &proj = wxGetApp().preset_bundle->project_config;
+                if (full.has("enable_prime_tower") && full.opt_bool("enable_prime_tower")) {
+                    json pt;
+                    const auto *tx = proj.option<ConfigOptionFloats>("wipe_tower_x");
+                    const auto *ty = proj.option<ConfigOptionFloats>("wipe_tower_y");
+                    if (tx != nullptr && ty != nullptr && !tx->values.empty() && !ty->values.empty())
+                        pt["corner_on_plate_mm"] = json::array({r2(tx->get_at(i)), r2(ty->get_at(i))});
+                    if (full.has("prime_tower_width"))
+                        pt["width_mm"] = r2(full.opt_float("prime_tower_width"));
+                    if (Print *print = plate->fff_print(); print != nullptr && plate->is_slice_result_valid() && print->has_wipe_tower() &&
+                                                           print->is_step_done(psWipeTower)) {
+                        // the print's box is around the tower's corner (brim and rotation included)
+                        const BoundingBoxf bb = print->get_wipe_tower_bbx();
+                        if (bb.defined && tx != nullptr && ty != nullptr && !tx->values.empty() && !ty->values.empty()) {
+                            const double cx = tx->get_at(i), cy = ty->get_at(i);
+                            pt["box_on_plate_mm_after_slice"] = json::array({r2(cx + bb.min.x()), r2(cy + bb.min.y()), r2(cx + bb.max.x()), r2(cy + bb.max.y())});
+                        }
+                    }
+                    pt["note"] = "printed only when the plate uses 2 or more filaments; plates prime_tower moves it";
+                    jp["prime_tower"] = pt;
+                }
+            }
             // filament changes and other custom G-code at layer heights on this plate
             if (auto it = p->model().plates_custom_gcodes.find(i); it != p->model().plates_custom_gcodes.end() && !it->second.gcodes.empty()) {
                 json cg = json::array();
@@ -2492,6 +2687,7 @@ json tool_set_settings(const json &args)
 
 json tool_transform_object(const json &args)
 {
+    wait_while_slicing(args);
     return on_gui([args]() -> json {
         Plater      *p       = plater();
         const int    obj_idx = find_object(args);
@@ -3152,6 +3348,7 @@ Transform3d mirror_across(Axis axis, double w)
 
 json tool_duplicate_object(const json &args)
 {
+    wait_while_slicing(args);
     return on_gui([args]() -> json {
         Plater        *p       = plater();
         Model         &model   = p->model();
@@ -3159,7 +3356,22 @@ json tool_duplicate_object(const json &args)
         ModelObject   *mo      = model.objects[obj_idx];
         PartPlateList &plates  = p->get_partplate_list();
         const int      src_pi  = plate_of_instance(obj_idx, 0);
-        // the next plate number makes a new, empty plate for the copy
+        // where the copies go: a list of spots, a number of copies at free spots, or one copy
+        std::vector<Vec2d> spots;
+        int                count = 1;
+        if (args.contains("centers_on_plate_mm")) {
+            const json &cs = args["centers_on_plate_mm"];
+            if (!cs.is_array() || cs.empty())
+                throw ToolError("'centers_on_plate_mm' is a list of [x, y], one per copy");
+            for (const json &c : cs) {
+                if (!c.is_array() || c.size() != 2 || !c[0].is_number() || !c[1].is_number())
+                    throw ToolError("each of 'centers_on_plate_mm' is [x, y]");
+                spots.emplace_back(c[0].get<double>(), c[1].get<double>());
+            }
+            count = int(spots.size());
+        } else
+            count = std::clamp(int(num(args, "copies", 1)), 1, 200);
+        // the next plate number makes a new, empty plate for the copies
         const bool new_plate = args.contains("plate") && args["plate"].is_number_integer() && args["plate"].get<int>() == plates.get_plate_count();
         if (new_plate && !p->can_add_plate())
             throw ToolError("MiniMe cannot add another plate now (it is slicing, or has the most plates it can)");
@@ -3169,46 +3381,60 @@ json tool_duplicate_object(const json &args)
             plates.create_plate();
             plates.update_plate_trans(plates.get_plate_count());
         }
-        const int      pi      = new_plate ? plates.get_plate_count() - 1 : args.contains("plate") && !args["plate"].is_null() ? plate_arg(args) : src_pi;
+        const int           pi = new_plate ? plates.get_plate_count() - 1 : args.contains("plate") && !args["plate"].is_null() ? plate_arg(args) : src_pi;
         const BoundingBoxf3 bb = mo->instance_bounding_box(0);
-        Vec2d target;
-        if (args.contains("center_on_plate_mm")) {
-            const json &c = args["center_on_plate_mm"];
-            if (!c.is_array() || c.size() != 2)
-                throw ToolError("'center_on_plate_mm' is [x, y] on the plate");
-            target = plate_origin(pi) + Vec2d(c[0].get<double>(), c[1].get<double>());
-        } else if (plates.get_plate(pi)->get_obj_and_inst_set().empty()) {
-            // an empty plate: its middle
-            const Vec3d c = plates.get_plate(pi)->get_build_volume().center();
-            target        = Vec2d(c.x(), c.y());
-        } else {
-            // the nearest free spot on that plate (MiniMe searches the current plate)
-            if (pi != plates.get_curr_plate_index())
-                p->select_plate(pi);
-            const Vec3d start = pi == src_pi ? bb.center() : plates.get_plate(pi)->get_build_volume().center();
-            const Vec2f cell  = p->canvas3D()->get_nearest_empty_cell(Vec2f(float(start.x()), float(start.y())),
-                                                                      Vec2f(float(bb.size().x() + 1.), float(bb.size().y() + 1.)));
-            target = cell.cast<double>();
+        const std::string   base_name = str(args, "name", mo->name + " copy");
+        std::vector<size_t> new_idxs;
+        json                made = json::array();
+        for (int k = 0; k < count; ++k) {
+            Vec2d target;
+            if (!spots.empty())
+                target = plate_origin(pi) + spots[k];
+            else if (args.contains("center_on_plate_mm") && count == 1) {
+                const json &c = args["center_on_plate_mm"];
+                if (!c.is_array() || c.size() != 2)
+                    throw ToolError("'center_on_plate_mm' is [x, y] on the plate");
+                target = plate_origin(pi) + Vec2d(c[0].get<double>(), c[1].get<double>());
+            } else if (plates.get_plate(pi)->get_obj_and_inst_set().empty() && k == 0) {
+                // an empty plate: its middle
+                const Vec3d c = plates.get_plate(pi)->get_build_volume().center();
+                target        = Vec2d(c.x(), c.y());
+            } else {
+                // the nearest free spot on that plate (MiniMe searches the current plate)
+                if (pi != plates.get_curr_plate_index())
+                    p->select_plate(pi);
+                const Vec3d start = pi == src_pi ? bb.center() : plates.get_plate(pi)->get_build_volume().center();
+                const Vec2f cell  = p->canvas3D()->get_nearest_empty_cell(Vec2f(float(start.x()), float(start.y())),
+                                                                          Vec2f(float(bb.size().x() + 1.), float(bb.size().y() + 1.)));
+                target = cell.cast<double>();
+            }
+            ModelObject *dst = model.add_object(*mo);
+            for (ModelVolume *mv : dst->volumes)
+                if (mv->is_model_part())
+                    mv->ensure_part_guid(true);
+            dst->name = unique_object_name(count == 1 ? base_name : base_name + " " + std::to_string(k + 1), dst);
+            const Vec3d d(target.x() - bb.center().x(), target.y() - bb.center().y(), 0.);
+            for (ModelInstance *inst : dst->instances)
+                inst->set_offset(inst->get_offset() + d);
+            model.set_assembly_pos(dst);
+            const size_t new_idx = model.objects.size() - 1;
+            new_idxs.push_back(new_idx);
+            // one at a time, so the next free spot sees this copy
+            wxGetApp().obj_list()->paste_objects_into_list({new_idx});
         }
-        ModelObject *dst = model.add_object(*mo);
-        for (ModelVolume *mv : dst->volumes)
-            if (mv->is_model_part())
-                mv->ensure_part_guid(true);
-        dst->name = unique_object_name(str(args, "name", mo->name + " copy"), dst);
-        const Vec3d d(target.x() - bb.center().x(), target.y() - bb.center().y(), 0.);
-        for (ModelInstance *inst : dst->instances)
-            inst->set_offset(inst->get_offset() + d);
-        model.set_assembly_pos(dst);
-        const size_t new_idx = model.objects.size() - 1;
-        wxGetApp().obj_list()->paste_objects_into_list({new_idx});
         p->set_plater_dirty(true);
-        const BoundingBoxf3 nb  = dst->instance_bounding_box(0);
-        const int           npi = plate_of_instance(int(new_idx), 0);
-        const Vec2d         o   = plate_origin(npi);
-        return {{"copied", mo->name}, {"new_object", {{"index", new_idx}, {"name", dst->name}}}, {"plate", npi},
-                {"center_on_plate_mm", xy(Vec2d(nb.center().x() - o.x(), nb.center().y() - o.y()))}, {"size_mm", xyz(nb.size())},
-                {"note", "the copy has every part, filament, paint and setting of the original; address objects by name"}};
-    });
+        for (size_t idx : new_idxs)
+            made.push_back(object_summary(int(idx)));
+        json j = {{"copied", mo->name}, {"plate", pi},
+                  {"note", "the copies have every part, filament, paint and setting of the original; address objects by name"}};
+        if (made.size() == 1) {
+            j["new_object"] = {{"index", made[0]["index"]}, {"name", made[0]["name"]}};
+            j["center_on_plate_mm"] = made[0]["center_on_plate_mm"];
+            j["size_mm"]            = made[0]["size_mm"];
+        } else
+            j["new_objects"] = made;
+        return j;
+    }, 300000);
 }
 
 json tool_mirror(const json &args)
@@ -4308,16 +4534,20 @@ const std::vector<Tool> &tools()
                 "move_by_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y] or [x, y, z]"},
                 "size_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z] new size; 0 keeps that size"}}, "required": ["object", "part"]})J",
             tool_move_part);
-        add("delete", "Deletes an object, or with 'part' one part of it, or with 'parts' several parts at once (one undo step). Object "
-            "indices change after an object is deleted: address objects by name.",
+        add("delete", "Deletes an object, or with 'part' one part of it, or with 'parts' several parts at once, or with 'objects' several "
+            "whole objects at once (one undo step). Object indices change after an object is deleted: address objects by name.",
             R"J({"type": "object", "properties": {"object": $OBJ, "part": {"type": ["integer", "string"]},
-                "parts": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "several parts (index or name)"}}, "required": ["object"]})J", tool_delete);
+                "parts": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "several parts (index or name)"},
+                "objects": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "several whole objects (index or name), instead of 'object'"}}})J", tool_delete);
         add("duplicate_object",
             "Copies an object with all its parts, filaments, paint and settings (one undo step), onto the same plate or another one "
-            "(plate index), at a place or the nearest free spot. Use it to try a new version without losing the current one.",
+            "(plate index), at a place or the nearest free spot. Use it to try a new version without losing the current one, or to "
+            "fill a plate with many copies in one step (centers_on_plate_mm: one copy per [x, y]; or copies: a number at free spots).",
             R"J({"type": "object", "properties": {"object": $OBJ,
                 "plate": {"type": "integer", "description": "plate index for the copy; the next number (the plate count) adds a new plate; default the original's plate"},
                 "center_on_plate_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y] on that plate; default the nearest free spot"},
+                "centers_on_plate_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "many copies: one per [x, y] on that plate"},
+                "copies": {"type": "integer", "description": "many copies, each at the nearest free spot"},
                 "name": {"type": "string"}}, "required": ["object"]})J",
             tool_duplicate_object);
         add("mirror",
@@ -4425,10 +4655,12 @@ const std::vector<Tool> &tools()
                 "with_part": {"type": ["integer", "string"], "description": "the part it is combined with"},
                 "keep_with_part": {"type": "boolean"}}, "required": ["object", "operation"]})J",
             tool_boolean);
-        add("plates", "Lists the plates and their objects, adds a plate, or deletes one (one undo step). Deleting a plate with objects "
-            "needs delete_objects=true; the plates after it move down one number.",
-            R"J({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "add", "delete"]},
-                "plate": {"type": "integer"}, "delete_objects": {"type": "boolean"}}, "required": ["action"]})J",
+        add("plates", "Lists the plates and their objects, adds a plate, deletes one, or moves a plate's prime tower (one undo step). "
+            "Deleting a plate with objects needs delete_objects=true; the plates after it move down one number. get_scene shows each "
+            "plate's prime tower (its corner, and after slicing the box it takes).",
+            R"J({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "add", "delete", "prime_tower"]},
+                "plate": {"type": "integer"}, "delete_objects": {"type": "boolean"},
+                "corner_on_plate_mm": {"type": "array", "items": {"type": "number"}, "description": "prime_tower: its front left corner [x, y] on the plate"}}, "required": ["action"]})J",
             tool_plates);
         add("add_filament",
             "Adds a filament slot to the project (as the sidebar's + does), with a colour and optionally a filament preset (default: "
@@ -4436,6 +4668,20 @@ const std::vector<Tool> &tools()
             R"J({"type": "object", "properties": {"colour": {"type": "string", "description": "#RRGGBB"},
                 "preset": {"type": "string", "description": "filament preset name, e.g. 'Bambu PLA Basic @BBL A1'"}}})J",
             tool_add_filament);
+        add("filament_profile",
+            "Filament profiles: get shows a slot's profile values (temperatures per plate type, flow ratio, max volumetric speed, "
+            "density, price, retraction, z hop, fans, pressure advance...); save makes a profile of the user's own from a base one "
+            "('from', default the slot's) with new 'values' and puts it in the slot - e.g. a brand the profiles do not have.",
+            R"J({"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["get", "save"]},
+                "filament": {"type": "integer", "description": "the slot, 1-based"},
+                "preset": {"type": "string", "description": "get: another profile than the slot's"},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "get: these settings instead of the usual ones"},
+                "name": {"type": "string", "description": "save: the new profile's name, e.g. 'Multifila PLA @BBL A1'"},
+                "from": {"type": "string", "description": "save: the profile to start from"},
+                "values": {"type": "object", "description": "save: setting -> value, e.g. {\"nozzle_temperature\": 210, \"filament_flow_ratio\": 0.98}"}},
+                "required": ["action"]})J",
+            tool_filament_profile);
         add("list_fonts", "Fonts on this computer for text (add_part / create_object shape=text).",
             R"J({"type": "object", "properties": {"query": {"type": "string", "description": "part of the name, e.g. 'bold' or 'impact'"}, "limit": {"type": "integer"}}})J",
             tool_list_fonts);
@@ -4611,7 +4857,8 @@ const char *INSTRUCTIONS =
     "- Height ranges: height_range gives a band of an object's height its own layer height or other settings (thick layers in a "
     "hidden body, thin ones at the details). Objects printed side by side need the same ranges to change filament on the same layers.\n"
     "- Filament colours: set_filament_colour gives a filament slot its colour (solid, translucent #RRGGBBAA, gradient, multi-color, "
-    "glow), e.g. to match a picture; add_filament adds a filament slot; mix_filaments adds a mixed filament (alternating layers of two or more filaments).\n"
+    "glow), e.g. to match a picture; add_filament adds a filament slot; filament_profile reads a slot's filament settings "
+    "and saves a profile of the user's own (temperatures, flow, speed, price) into a slot; mix_filaments adds a mixed filament (alternating layers of two or more filaments).\n"
     "- Pauses: layer_gcode adds a pause (to insert magnets, nuts...) or custom G-code before a layer, lists and removes them.\n"
     "- Printer: set_printer switches to any brand's printer (or lists them); get_scene says which printer is used. Printers "
     "that are not Bambu Lab print from a G-code file (USB stick / SD card), or over the network once the user set its address.\n"

@@ -1,5 +1,7 @@
 #include "PresetComboBoxes.hpp"
 
+#include <unordered_map>
+
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -1311,60 +1313,54 @@ void PlaterPresetComboBox::update()
                 //    if (GetCount() == 1) Clear();
                 //    else SetString(GetCount() - 1, "");
                 //}
-                if (group == "System presets" || group == "Unsupported presets")
-                    std::sort(list.begin(), list.end(), [&preset_filament_vendors, &first_vendors, &preset_filament_types, &first_types, &polymaker_priority](auto *l, auto *r) {
-                        { // Compare order
-                            const auto &filament_orders = get_filament_orders();
-                            auto iter1 = std::find(filament_orders.begin(), filament_orders.end(), l->first);
-                            auto iter2 = std::find(filament_orders.begin(), filament_orders.end(), r->first);
-                            if (iter1 != iter2)
-                                return iter1 < iter2;
+                if (group == "System presets" || group == "Unsupported presets") {
+                    // SliceOfMe: the same order as before, but each preset's ranks are found once, not in every comparison
+                    // (with many printer brands the list has thousands of presets, and opening a project froze for seconds)
+                    struct SortKey { size_t order, vendor, type; bool polymaker; int poly_prio; bool fiberon; };
+                    const auto &filament_orders = get_filament_orders();
+                    std::unordered_map<std::string, size_t> order_of;
+                    for (size_t i = 0; i < filament_orders.size(); ++i)
+                        order_of.emplace(filament_orders[i], i);
+                    auto rank = [](const std::vector<std::string> &v, const std::string &x) {
+                        return size_t(std::find(v.begin(), v.end(), x) - v.begin());
+                    };
+                    std::unordered_map<const void *, SortKey> keys;
+                    for (auto *e : list) {
+                        const std::string name   = into_u8(e->first);
+                        const std::string vendor = preset_filament_vendors[e->first];
+                        const auto        o      = order_of.find(name);
+                        SortKey k;
+                        k.order     = o == order_of.end() ? filament_orders.size() : o->second;
+                        k.vendor    = rank(first_vendors, vendor);
+                        k.type      = rank(first_types, preset_filament_types[e->first]);
+                        k.polymaker = vendor == "Polymaker";
+                        const size_t pp = size_t(std::find(polymaker_priority.begin(), polymaker_priority.end(), name) - polymaker_priority.begin());
+                        k.poly_prio = pp < polymaker_priority.size() ? int(pp) : -1;
+                        k.fiberon   = e->first.StartsWith("Fiberon");
+                        keys.emplace(e, k);
+                    }
+                    std::sort(list.begin(), list.end(), [&keys](auto *l, auto *r) {
+                        const SortKey &a = keys.at(l), &b = keys.at(r);
+                        if (a.order != b.order)
+                            return a.order < b.order;
+                        if (a.vendor != b.vendor)
+                            return a.vendor < b.vendor;
+                        if (a.polymaker && b.polymaker) {
+                            if (a.poly_prio >= 0 && b.poly_prio >= 0)
+                                return a.poly_prio < b.poly_prio;
+                            if (a.poly_prio >= 0)
+                                return true;
+                            if (b.poly_prio >= 0)
+                                return false;
+                            if (a.fiberon == b.fiberon)
+                                return l->first < r->first;
+                            return a.fiberon;
                         }
-                        { // Compare vendor
-                            auto iter1 = std::find(first_vendors.begin(), first_vendors.end(), preset_filament_vendors[l->first]);
-                            auto iter2 = std::find(first_vendors.begin(), first_vendors.end(), preset_filament_vendors[r->first]);
-                            if (iter1 != iter2)
-                                return iter1 < iter2;
-                        }
-                        if (preset_filament_vendors[l->first] == "Polymaker" && preset_filament_vendors[r->first] == "Polymaker") {
-                            wxString l_name = l->first;
-                            wxString r_name = r->first;
-
-                            // Check if left is in priority list
-                            auto l_priority_it = std::find(polymaker_priority.begin(), polymaker_priority.end(), l_name);
-                            int  l_priority    = (l_priority_it != polymaker_priority.end()) ? std::distance(polymaker_priority.begin(), l_priority_it) : -1;
-
-                            // Check if right is in priority list
-                            auto r_priority_it = std::find(polymaker_priority.begin(), polymaker_priority.end(), r_name);
-                            int  r_priority    = (r_priority_it != polymaker_priority.end()) ? std::distance(polymaker_priority.begin(), r_priority_it) : -1;
-
-                            // If both have priority positions, sort by priority
-                            if (l_priority >= 0 && r_priority >= 0) return l_priority < r_priority;
-
-                            // If only left has priority, it comes first
-                            if (l_priority >= 0) return true;
-
-                            // If only right has priority, it comes first
-                            if (r_priority >= 0) return false;
-
-                            // Check if either starts with "Fiberon"
-                            bool l_is_fiberon = l_name.StartsWith("Fiberon");
-                            bool r_is_fiberon = r_name.StartsWith("Fiberon");
-
-                            // If both are Fiberon or both are not, sort alphabetically
-                            if (l_is_fiberon == r_is_fiberon) return l_name < r_name;
-
-                            // Fiberon comes before non-Fiberon (after priority items)
-                            return l_is_fiberon;
-                        }
-                        { // Compare type
-                            auto iter1 = std::find(first_types.begin(), first_types.end(), preset_filament_types[l->first]);
-                            auto iter2 = std::find(first_types.begin(), first_types.end(), preset_filament_types[r->first]);
-                            if (iter1 != iter2)
-                                return iter1 < iter2;
-                        }
+                        if (a.type != b.type)
+                            return a.type < b.type;
                         return l->first < r->first;
                     });
+                }
                 bool unsupported = group == "Unsupported presets";
                 for (auto it : list) {
                     auto groupName2 = groupByGroup ? groupName : preset_filament_vendors[it->first];
