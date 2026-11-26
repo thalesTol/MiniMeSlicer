@@ -5,6 +5,7 @@
 #include "I18N.hpp"
 #include "MainFrame.hpp"
 #include "MiniMeBridge.hpp"
+#include "Plater.hpp"
 #include "Widgets/WebView.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Utils.hpp"
@@ -202,6 +203,19 @@ fs::path chat_dir()
     return dir;
 }
 
+// names given with rename_chat, by Claude Code session id (Claude Code's own chat files are not written by MiniMe)
+json load_titles()
+{
+    boost::nowide::ifstream in(utf8(chat_dir() / "titles.json").c_str(), std::ios::binary);
+    if (!in)
+        return json::object();
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    json        j = json::parse(text, nullptr, false);
+    return j.is_object() ? j : json::object();
+}
+
+bool write_text(const fs::path &file, const std::string &text);
+
 bool write_text(const fs::path &file, const std::string &text)
 {
     boost::nowide::ofstream out(utf8(file).c_str(), std::ios::binary | std::ios::trunc);
@@ -396,8 +410,10 @@ ChatPanel::ChatPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY, wxDefaultPosi
     s_panel = this;
     SetSizer(new wxBoxSizer(wxVERTICAL));
     SetBackgroundColour(wxGetApp().dark_mode() ? wxColour(18, 22, 31) : wxColour(247, 248, 251));
-    if (AppConfig *config = wxGetApp().app_config)
-        m_model = config->get("minime_chat_model");
+    if (AppConfig *config = wxGetApp().app_config) {
+        m_model  = config->get("minime_chat_model");
+        m_effort = config->get("minime_chat_effort");
+    }
 
     m_sign_in_timer.SetOwner(this);
     Bind(wxEVT_TIMER, [this](wxTimerEvent &) {
@@ -489,6 +505,7 @@ void ChatPanel::send_config()
     json c = {{"kind", "config"},
               {"dark", wxGetApp().dark_mode()},
               {"model", m_model},
+              {"effort", m_effort},
               {"claude", claude.empty() ? json() : json(utf8(claude))},
               {"chat_dir", utf8(chat_dir())},
               {"session_id", m_session_id}};
@@ -587,14 +604,28 @@ void ChatPanel::start_claude(const std::string &resume_id, const std::string &cw
         args.push_back(L"--model");
         args.push_back(boost::nowide::widen(m_model));
     }
+    if (!m_effort.empty()) {
+        // how hard Claude thinks: low, medium, high, xhigh, max
+        args.push_back(L"--effort");
+        args.push_back(boost::nowide::widen(m_effort));
+    }
     if (!resume_id.empty()) {
         args.push_back(L"--resume");
         args.push_back(boost::nowide::widen(resume_id));
         if (fork)
             args.push_back(L"--fork-session");
     } else {
+        // a new chat is named after the project (rename_chat names it otherwise)
+        std::string name = "MiniMe chat";
+        if (Plater *p = wxGetApp().plater()) {
+            const std::string project = into_u8(p->get_project_name());
+            if (!project.empty() && project != "Untitled" && project != into_u8(_L("Untitled")))
+                name = project;
+        }
         args.push_back(L"--name");
-        args.push_back(L"MiniMe chat");
+        args.push_back(boost::nowide::widen(name));
+        if (name != "MiniMe chat")
+            send_to_page(json({{"kind", "title"}, {"title", name}}).dump());
     }
 
     auto run = std::make_shared<ClaudeRun>();
@@ -709,6 +740,27 @@ void ChatPanel::on_claude_lines(int run_id, std::vector<std::string> &&lines)
         send_to_page(out);
 }
 
+std::string ChatPanel::rename_current(const std::string &title_in)
+{
+    std::string title = title_in;
+    title.erase(0, title.find_first_not_of(" \t\r\n"));
+    title.erase(title.find_last_not_of(" \t\r\n") + 1);
+    if (title.empty())
+        return "give the chat a name";
+    if (title.size() > 120)
+        title.resize(120);
+    if (s_panel == nullptr)
+        return "the chat is not open";
+    if (s_panel->m_session_id.empty())
+        return "the chat has not started yet";
+    json titles = load_titles();
+    titles[s_panel->m_session_id] = title;
+    if (!write_text(chat_dir() / "titles.json", titles.dump(1)))
+        return "MiniMe could not save the name";
+    s_panel->send_to_page(json({{"kind", "title"}, {"title", title}}).dump());
+    return "";
+}
+
 void ChatPanel::on_claude_exit(int run_id)
 {
     if (!m_run || run_id != m_run->id)
@@ -750,9 +802,12 @@ void ChatPanel::list_chats()
         std::sort(files.begin(), files.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
         if (files.size() > 60)
             files.resize(60);
-        json chats = json::array();
+        json       chats  = json::array();
+        const json titles = load_titles();
         for (const auto &[when, file] : files) {
             ChatInfo info = read_chat_info(file);
+            if (titles.contains(info.id) && titles[info.id].is_string())
+                info.title = titles[info.id].get<std::string>();
             if (info.first_prompt.empty() && info.title.empty())
                 continue;
             const bool own = file.parent_path().filename().string() == mine;
@@ -787,6 +842,8 @@ void ChatPanel::open_chat(const std::string &path, bool fork)
     send_to_page(R"({"kind":"loading_chat"})");
     std::thread([file, fork] {
         ChatInfo           info = read_chat_info(file);
+        if (const json titles = load_titles(); titles.contains(info.id) && titles[info.id].is_string())
+            info.title = titles[info.id].get<std::string>();
         std::deque<json>   entries;
         boost::nowide::ifstream in(utf8(file).c_str(), std::ios::binary);
         std::string        line;
@@ -867,6 +924,10 @@ void ChatPanel::on_script_message(wxWebViewEvent &evt)
     } else if (cmd == "send") {
         if (!msg.contains("content") || !msg["content"].is_array())
             return;
+        // a new thinking level: Claude Code takes it when it starts, so it starts again here and continues the same chat
+        if (m_run && m_restart_next)
+            stop_claude();
+        m_restart_next = false;
         if (!m_run) {
             const std::string resume = m_resume_id.empty() ? m_session_id : m_resume_id;
             start_claude(resume, m_resume_cwd, m_resume_fork);
@@ -929,6 +990,12 @@ void ChatPanel::on_script_message(wxWebViewEvent &evt)
                 request["model"] = m_model;
             write_line(json({{"type", "control_request"}, {"request_id", "minime-model"}, {"request", request}}).dump());
         }
+    } else if (cmd == "set_effort") {
+        m_effort = msg.value("effort", "");
+        if (AppConfig *config = wxGetApp().app_config)
+            config->set("minime_chat_effort", m_effort);
+        if (m_run)
+            m_restart_next = true; // from the next message on
     } else if (cmd == "open_link") {
         const std::string url = msg.value("url", "");
         if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)

@@ -10,6 +10,7 @@
 #include "GLToolbar.hpp"
 #include "GUI_ObjectList.hpp"
 #include "MiniMePricing.hpp"
+#include "MiniMeChat.hpp"
 #include "MiniMeShapes.hpp"
 #include "ObjectDataViewModel.hpp"
 #include "Tab.hpp"
@@ -39,6 +40,7 @@
 #include "libslic3r/QuadricEdgeCollapse.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/MeshBoolean.hpp"
+#include "libslic3r/Slicing.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 
 #include <boost/asio.hpp>
@@ -77,6 +79,16 @@ struct ToolError : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
+
+struct Tool
+{
+    std::string                       name;
+    std::string                       description;
+    json                              schema;
+    std::function<json(const json &)> run;
+};
+
+const std::vector<Tool> &tools();
 
 std::atomic_bool s_stop{false};
 std::atomic_bool s_running{false};
@@ -1619,10 +1631,20 @@ json tool_filament_profile(const json &args)
         // check every value before changing anything
         DynamicPrintConfig cfg = base->config;
         json               changed = json::object();
-        if (args.contains("values")) {
-            if (!args["values"].is_object())
-                throw ToolError("'values' is {setting: value}");
-            for (auto &[k, v] : args["values"].items()) {
+        json               values  = args.contains("values") && args["values"].is_object() ? args["values"] : json::object();
+        // the brand and type the filament lists group it under
+        if (args.contains("vendor"))
+            values["filament_vendor"] = str(args, "vendor", "");
+        if (args.contains("type"))
+            values["filament_type"] = str(args, "type", "");
+        if (flag(args, "all_printers", false)) {
+            values["compatible_printers"]           = "";
+            values["compatible_printers_condition"] = "";
+        }
+        if (args.contains("values") && !args["values"].is_object())
+            throw ToolError("'values' is {setting: value}");
+        {
+            for (auto &[k, v] : values.items()) {
                 if (!cfg.has(k))
                     throw ToolError("'" + k + "' is not a filament setting (filament_profile get lists the usual ones)");
                 const std::string text = v.is_string() ? v.get<std::string>() : v.is_boolean() ? (v.get<bool>() ? "1" : "0") : v.dump();
@@ -1657,6 +1679,149 @@ json tool_filament_profile(const json &args)
         return {{"filament", slot}, {"saved_profile", new_name}, {"based_on", base->name}, {"changed", changed},
                 {"note", "a profile of the user's own (it shows under user presets, also in other projects); slice again to use it"}};
     });
+}
+
+json tool_variable_layer_height(const json &args)
+{
+    const std::string action = lower(str(args, "action", "get"));
+    if (action != "get" && action != "reset" && action != "adaptive")
+        throw ToolError("'action' is get, reset or adaptive");
+    const double quality = std::clamp(num(args, "quality", 0.5), 0., 1.);
+    return on_gui([args, action, quality]() -> json {
+        Plater          *p = plater();
+        std::vector<int> idxs;
+        if (args.contains("objects") && args["objects"].is_array()) {
+            for (const json &o : args["objects"])
+                idxs.push_back(find_object(json{{"object", o}}));
+        } else if (args.contains("object"))
+            idxs.push_back(find_object(args));
+        else
+            for (size_t i = 0; i < p->model().objects.size(); ++i)
+                idxs.push_back(int(i));
+        json out = json::array();
+        bool changed = false;
+        std::unique_ptr<Plater::TakeSnapshot> snapshot;
+        for (int idx : idxs) {
+            ModelObject *mo = p->model().objects[idx];
+            const std::vector<coordf_t> prof = mo->layer_height_profile.get();
+            json j = {{"object", mo->name}, {"variable_layer_height", !prof.empty()}};
+            if (prof.size() >= 4) {
+                double hmin = 1e9, hmax = 0.;
+                for (size_t k = 1; k < prof.size(); k += 2) {
+                    hmin = std::min(hmin, double(prof[k]));
+                    hmax = std::max(hmax, double(prof[k]));
+                }
+                j["layer_heights_mm"] = json::array({r2(hmin * 1000.) / 1000., r2(hmax * 1000.) / 1000.});
+            }
+            if ((action == "reset" && !prof.empty()) || action == "adaptive") {
+                if (!snapshot) {
+                    close_gizmo();
+                    // the variable layer height editor keeps its own copy: close it first
+                    if (GLCanvas3D *canvas = p->get_view3D_canvas3D(); canvas != nullptr && canvas->is_layers_editing_enabled())
+                        canvas->enable_layers_editing(false);
+                    snapshot = std::make_unique<Plater::TakeSnapshot>(p, "Claude: reset variable layer height");
+                }
+                if (action == "adaptive") {
+                    // as the Variable layer height tool's Adaptive: thin layers where the surface slopes, thick ones elsewhere
+                    const DynamicPrintConfig full = wxGetApp().preset_bundle->full_config();
+                    const SlicingParameters  sp   = PrintObject::slicing_parameters(full, *mo, float(mo->instance_bounding_box(0).size().z()));
+                    std::vector<double>      prof2 = layer_height_profile_adaptive(sp, *mo, float(quality));
+                    if (prof2.empty())
+                        throw ToolError("MiniMe made no adaptive layer heights for " + mo->name);
+                    double hmin = 1e9, hmax = 0.;
+                    for (size_t k = 1; k < prof2.size(); k += 2) {
+                        hmin = std::min(hmin, prof2[k]);
+                        hmax = std::max(hmax, prof2[k]);
+                    }
+                    mo->layer_height_profile.set(std::vector<coordf_t>(prof2.begin(), prof2.end()));
+                    j["variable_layer_height"] = true;
+                    j["layer_heights_mm"]      = json::array({std::round(hmin * 1000.) / 1000., std::round(hmax * 1000.) / 1000.});
+                    j["made_adaptive"]         = true;
+                } else {
+                    mo->layer_height_profile.clear();
+                    j["variable_layer_height"] = false;
+                    j["reset"]                 = true;
+                }
+                p->changed_object(idx);
+                wxGetApp().obj_list()->update_info_items(size_t(idx));
+                changed = true;
+            }
+            if (action == "get" || j.contains("reset") || j.contains("made_adaptive") || args.contains("object") || args.contains("objects"))
+                out.push_back(j);
+        }
+        if (changed)
+            p->set_plater_dirty(true);
+        return {{"objects", out},
+                {"note", "a variable layer height (from the toolbar's Variable layer height, or saved in a project) wins over "
+                         "layer_height and height ranges; after a reset the object prints with the normal layer height again"}};
+    });
+}
+
+json tool_rename_chat(const json &args)
+{
+    const std::string title = str(args, "title", "");
+    return on_gui([title]() -> json {
+        const std::string err = ChatPanel::rename_current(title);
+        if (!err.empty())
+            throw ToolError(err);
+        return {{"chat_name", title}};
+    });
+}
+
+// a tool by name (for batch)
+const Tool *find_tool(const std::string &name)
+{
+    for (const Tool &t : tools())
+        if (t.name == name)
+            return &t;
+    return nullptr;
+}
+
+json tool_batch(const json &args)
+{
+    if (!args.contains("calls") || !args["calls"].is_array() || args["calls"].empty())
+        throw ToolError("give 'calls': a list of {\"tool\": name, \"args\": {...}}");
+    if (args["calls"].size() > 200)
+        throw ToolError("at most 200 calls in one batch");
+    const bool stop    = flag(args, "stop_on_error", true);
+    const bool full    = flag(args, "full_results", false);
+    json       results = json::array();
+    int        done = 0, failed = 0;
+    for (const json &c : args["calls"]) {
+        const std::string name = c.is_object() ? c.value("tool", "") : "";
+        json              r    = {{"tool", name}};
+        try {
+            if (name.empty() || name == "batch")
+                throw ToolError("each call is {\"tool\": name, \"args\": {...}} (no batch inside batch)");
+            const Tool *t = find_tool(name);
+            if (t == nullptr)
+                throw ToolError("there is no tool '" + name + "'");
+            const json a   = c.contains("args") && c["args"].is_object() ? c["args"] : json::object();
+            json       out = t->run(a);
+            if (out.is_object() && out.contains("content")) // pictures are left out of a batch
+                out = {{"note", "this tool's picture is not part of a batch result; call it on its own"}};
+            std::string text = out.dump();
+            if (!full && text.size() > 400)
+                r["result"] = text.substr(0, 400) + " ...";
+            else
+                r["result"] = out;
+            r["ok"] = true;
+            ++done;
+        } catch (const std::exception &e) {
+            r["ok"]    = false;
+            r["error"] = e.what();
+            ++failed;
+            results.push_back(r);
+            if (stop) {
+                results.push_back({{"stopped", "the calls after this one were not run (stop_on_error)"}});
+                break;
+            }
+            continue;
+        }
+        results.push_back(r);
+    }
+    return {{"done", done}, {"failed", failed}, {"results", results},
+            {"note", "each call is its own undo step; check the result with get_scene, section or slice"}};
 }
 
 json tool_list_fonts(const json &args)
@@ -2284,6 +2449,8 @@ json tool_get_scene(const json &)
             for (const std::string &key : mo->config.keys())
                 overrides[key] = mo->config.opt_serialize(key);
             jo["setting_overrides"] = overrides;
+            if (!mo->layer_height_profile.empty())
+                jo["variable_layer_height"] = "yes - it overrides layer_height and height ranges; variable_layer_height reset clears it";
             jobjs.push_back(jo);
         }
         j["objects"] = jobjs;
@@ -4361,14 +4528,6 @@ void mark_seen()
 // ---------------------------------------------------------------------------------------------------------------------
 // the tool list
 
-struct Tool
-{
-    std::string                       name;
-    std::string                       description;
-    json                              schema;
-    std::function<json(const json &)> run;
-};
-
 const std::vector<Tool> &tools()
 {
     static const std::string OBJ = R"J({"type": ["integer", "string"], "description": "the object: its index (0, 1, ...) or its name, as get_scene lists them"})J";
@@ -4671,7 +4830,8 @@ const std::vector<Tool> &tools()
         add("filament_profile",
             "Filament profiles: get shows a slot's profile values (temperatures per plate type, flow ratio, max volumetric speed, "
             "density, price, retraction, z hop, fans, pressure advance...); save makes a profile of the user's own from a base one "
-            "('from', default the slot's) with new 'values' and puts it in the slot - e.g. a brand the profiles do not have.",
+            "('from', default the slot's) with new 'values', its brand ('vendor') and 'type', and puts it in the slot - a new "
+            "filament brand or type for the lists, or a calibration result kept for good.",
             R"J({"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["get", "save"]},
                 "filament": {"type": "integer", "description": "the slot, 1-based"},
@@ -4679,9 +4839,35 @@ const std::vector<Tool> &tools()
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "get: these settings instead of the usual ones"},
                 "name": {"type": "string", "description": "save: the new profile's name, e.g. 'Multifila PLA @BBL A1'"},
                 "from": {"type": "string", "description": "save: the profile to start from"},
-                "values": {"type": "object", "description": "save: setting -> value, e.g. {\"nozzle_temperature\": 210, \"filament_flow_ratio\": 0.98}"}},
+                "values": {"type": "object", "description": "save: setting -> value, e.g. {\"nozzle_temperature\": 210, \"filament_flow_ratio\": 0.98}"},
+                "vendor": {"type": "string", "description": "save: the brand it is listed under, e.g. 'Multifila'"},
+                "type": {"type": "string", "description": "save: the filament type, e.g. PLA, PETG, TPU"},
+                "all_printers": {"type": "boolean", "description": "save: usable with every printer, not only those of the base profile"}},
                 "required": ["action"]})J",
             tool_filament_profile);
+        add("variable_layer_height",
+            "Variable layer height (made with the toolbar's Variable layer height tool, or saved in a project) per object: get shows "
+            "which objects have one and its range of layer heights; reset clears it so the object prints with the normal layer "
+            "height (and height ranges) again; adaptive makes one as the tool's Adaptive button does (thin layers on slopes and "
+            "curved tops, thick ones on straight walls: finer surfaces in less time; quality 0 = fastest, 1 = finest). It wins "
+            "over layer_height and height_range, so reset it when an object's layers do not follow them.",
+            R"J({"type": "object", "properties": {"action": {"type": "string", "enum": ["get", "reset", "adaptive"]},
+                "quality": {"type": "number", "description": "adaptive: 0 (fastest) to 1 (finest), default 0.5"},
+                "object": $OBJ, "objects": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "several objects; leave out object(s) for all"}},
+                "required": ["action"]})J",
+            tool_variable_layer_height);
+        add("rename_chat",
+            "Names this chat (as it shows in the chat's list of earlier chats), e.g. after the project or what it is about. A new "
+            "chat is named after the project; rename it when the project has a new name or the user asks.",
+            R"J({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]})J", tool_rename_chat);
+        add("batch",
+            "Runs many tool calls in one request, in order (e.g. a hole in 30 pieces, 30 parts moved, filaments of 20 objects, "
+            "pauses on 6 plates): {calls: [{tool, args}, ...]}. Stops at the first error unless stop_on_error is false. Each "
+            "call is its own undo step; results are shortened unless full_results.",
+            R"J({"type": "object", "properties": {
+                "calls": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}},
+                "stop_on_error": {"type": "boolean"}, "full_results": {"type": "boolean"}}, "required": ["calls"]})J",
+            tool_batch);
         add("list_fonts", "Fonts on this computer for text (add_part / create_object shape=text).",
             R"J({"type": "object", "properties": {"query": {"type": "string", "description": "part of the name, e.g. 'bold' or 'impact'"}, "limit": {"type": "integer"}}})J",
             tool_list_fonts);
@@ -4802,6 +4988,51 @@ const std::vector<Tool> &tools()
             tool_height_range);
         add("repair_object", "Repairs an object's mesh errors (open edges, flipped faces), as Fix model does. get_scene shows mesh errors per part.",
             R"J({"type": "object", "properties": {"object": $OBJ}, "required": ["object"]})J", tool_repair);
+        // the same step on many objects in one call: 'objects' instead of 'object' (e.g. a setting or a height band on 40 pieces)
+        static const std::set<std::string> per_object = {"set_settings", "height_range", "set_filament", "transform_object", "paint_color",
+                                                         "paint_supports", "mirror", "repair_object", "move_part", "add_part", "cut_object"};
+        for (Tool &t : l) {
+            if (per_object.count(t.name) == 0 || !t.schema.contains("properties") || !t.schema["properties"].contains("object"))
+                continue;
+            t.schema["properties"]["objects"] = {{"type", "array"}, {"items", {{"type", json::array({"integer", "string"})}}},
+                                                 {"description", "the same step on each of these objects (index or name), instead of 'object'"}};
+            if (t.schema.contains("required") && t.schema["required"].is_array()) {
+                json req = json::array();
+                for (const json &r : t.schema["required"])
+                    if (r != "object")
+                        req.push_back(r);
+                t.schema["required"] = req;
+            }
+            t.run = [run = t.run, name = t.name](const json &args) -> json {
+                if (!args.contains("objects"))
+                    return run(args);
+                if (!args["objects"].is_array() || args["objects"].empty())
+                    throw ToolError("'objects' is a list of objects (index or name)");
+                // names first: indexes can change while objects are changed
+                std::vector<std::string> names;
+                on_gui([&args, &names]() -> json {
+                    for (const json &o : args["objects"])
+                        names.push_back(plater()->model().objects[find_object(json{{"object", o}})]->name);
+                    return {};
+                });
+                json results = json::array();
+                int  done    = 0;
+                for (const std::string &n : names) {
+                    json one = args;
+                    one.erase("objects");
+                    one["object"] = n;
+                    try {
+                        run(one);
+                        ++done;
+                        results.push_back({{"object", n}, {"ok", true}});
+                    } catch (const std::exception &e) {
+                        results.push_back({{"object", n}, {"ok", false}, {"error", e.what()}});
+                    }
+                }
+                return {{"tool", name}, {"done", done}, {"of", names.size()}, {"results", results},
+                        {"note", "each object is its own undo step; get_scene shows the result"}};
+            };
+        }
         return l;
     }();
     return list;
@@ -4836,6 +5067,11 @@ const char *INSTRUCTIONS =
     "object or one part), add_model (.stl/.obj), create_object (a new object from a shape or text), split_object (a mesh with "
     "separate pieces into objects or parts), delete, assemble_objects (join objects into one, keeping places), select_plate, "
     "plates (list, add, delete plates), repair_object. Object names are unique: use the name the tool answers with.\n"
+    "- Many of the same step (holes in 30 pieces, filaments of 20 objects, pauses on every plate): batch runs them in one "
+    "request; duplicate_object copies many at once; delete takes a list of objects.\n"
+    "- Layer heights: an object with a variable layer height (get_scene says so) ignores layer_height and height ranges; "
+    "variable_layer_height reset clears it.\n"
+    "- This chat: rename_chat names it (a new chat is named after the project).\n"
     "- Modeling: add_part / create_object shapes: box, rounded box, cylinder, tube (ring: keyring loops, spacers), cone, sphere, "
     "polygon (any flat outline from corners), text in any installed font (list_fonts; raised, or engraved as a negative part; "
     "mirror=true on a face printed face down). boolean makes parts into real meshes: union, subtract, intersect, bake_holes. "
@@ -4864,8 +5100,13 @@ const char *INSTRUCTIONS =
     "that are not Bambu Lab print from a G-code file (USB stick / SD card), or over the network once the user set its address.\n"
     "- Calibration: calibration_test starts a test of the Calibration menu (temperature, max flowrate, pressure advance, flow "
     "ratio, retraction, VFA, cornering, input shaping) as a new project, only from an empty project with no unsaved settings. "
-    "Read the user's result with its value_by_height; to keep a result, tell the user which setting to change in their filament "
-    "or printer preset.\n"
+    "Read the user's result with its value_by_height.\n"
+    "- Calibrating accurately: one filament at a time, in this order - temperature, max_flowrate, flow_coarse then flow_fine, "
+    "pressure_advance, retraction. For each test: tell the user what to look for, ask for a close, well-lit photo (or the "
+    "block / height they like best), judge it from the photo, and turn it into a number with value_by_height. Keep each "
+    "result in the filament's own profile with filament_profile save (e.g. 'Multifila PLA @BBL A1', vendor and type set) "
+    "before the next test, so the next test starts from it; a second, narrower run of a test (around the best value) makes "
+    "it more exact. Printer limits (max_flowrate) go into filament_max_volumetric_speed of that filament.\n"
     "- Price: price gives what to charge for a plate (it slices first when needed), or with plate=\"all\" for a product made of "
     "every plate, with the user's own costs and profit margins (R$), the break-even price and whether a given price is worth "
     "it; pricing reads or (when the user asks) changes their saved costs and filament "

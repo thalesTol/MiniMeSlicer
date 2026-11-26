@@ -27298,6 +27298,19 @@ int Plater::delete_plate(int plate_index)
     take_snapshot("delete partplate");
     ret = p->partplate_list.delete_plate(index);
 
+    // SliceOfMe: pauses and other layer G-code are kept per plate number; the plates after the deleted one moved down a
+    // number, so their G-code moves with them (it used to stay behind and land on the wrong plate)
+    if (ret >= 0) {
+        std::map<int, CustomGCode::Info> renumbered;
+        for (auto &[plate, info] : p->model.plates_custom_gcodes) {
+            if (plate < index)
+                renumbered.emplace(plate, std::move(info));
+            else if (plate > index)
+                renumbered.emplace(plate - 1, std::move(info));
+        }
+        p->model.plates_custom_gcodes = std::move(renumbered);
+    }
+
     //BBS: update the current print to the current plate
     p->partplate_list.update_slice_context_to_current_plate(p->background_process);
     p->preview->update_gcode_result(p->partplate_list.get_current_slice_result());

@@ -41,7 +41,7 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"), scroll: $("scroll"), messages: $("messages"), empty: $("empty"), input: $("input"), send: $("btn-send"),
-    box: $("box"), attachments: $("attachments"), menu: $("menu"), models: $("models"), account: $("account"),
+    box: $("box"), attachments: $("attachments"), menu: $("menu"), models: $("models"), efforts: $("efforts"), account: $("account"),
     history: $("history"), historyBody: $("history-body"), gate: $("gate"), gateBody: $("gate-body"), modelChip: $("model-chip"),
     lightbox: $("lightbox"), lightboxImg: $("lightbox-img"),
   };
@@ -82,6 +82,16 @@
     started: false,
     stopped: false,
   };
+
+  // how hard Claude thinks (Claude Code's --effort); more thinking is slower and uses more of the plan
+  const EFFORTS = [
+    { value: "", label: "Default", sub: "Claude Code's choice" },
+    { value: "low", label: "Low", sub: "Quick answers" },
+    { value: "medium", label: "Medium", sub: "" },
+    { value: "high", label: "High", sub: "Careful" },
+    { value: "xhigh", label: "Extra high", sub: "" },
+    { value: "max", label: "Max", sub: "Deepest, slowest" },
+  ];
 
   const MODELS = [
     { value: "", label: "Default", sub: "Claude Code's choice" },
@@ -702,6 +712,7 @@
   $("btn-new").addEventListener("click", () => {
     if (state.busy) post({ cmd: "interrupt" });
     post({ cmd: "new_chat" });
+    showTitle("");
     clearChat();
     els.input.focus();
   });
@@ -781,7 +792,27 @@
       b.addEventListener("click", () => { state.model = m.value; post({ cmd: "set_model", model: m.value }); renderModels(); closeMenu(); });
       els.models.appendChild(b);
     });
-    els.modelChip.innerHTML = esc(modelLabel(state.model)) + icon("down");
+    const eff = EFFORTS.find((x) => x.value === (state.effort || ""));
+    els.modelChip.innerHTML = esc(modelLabel(state.model)) + (state.effort && eff ? " · " + esc(eff.label) : "") + icon("down");
+    renderEfforts();
+  }
+  function renderEfforts() {
+    if (!els.efforts) return;
+    els.efforts.innerHTML = "";
+    EFFORTS.forEach((m) => {
+      const b = el("button", "menu-item");
+      b.setAttribute("role", "menuitemradio");
+      b.setAttribute("aria-checked", String(m.value === (state.effort || "")));
+      b.innerHTML = '<span class="check">' + (m.value === (state.effort || "") ? icon("check") : "") + "</span><span>" + esc(m.label) + (m.sub ? '<span class="sub">' + esc(m.sub) + "</span>" : "") + "</span>";
+      b.addEventListener("click", () => { state.effort = m.value; post({ cmd: "set_effort", effort: m.value }); renderModels(); closeMenu(); });
+      els.efforts.appendChild(b);
+    });
+  }
+  function showTitle(t) {
+    const n = document.querySelector(".top .name");
+    if (!n) return;
+    n.textContent = t ? "Claude · " + t : "Claude";
+    n.title = t || "";
   }
   function openMenu() { els.menu.classList.remove("hidden"); $("btn-menu").setAttribute("aria-expanded", "true"); }
   function closeMenu() { els.menu.classList.add("hidden"); $("btn-menu").setAttribute("aria-expanded", "false"); }
@@ -846,8 +877,10 @@
           case "config":
             document.body.classList.toggle("dark", !!msg.dark);
             state.model = msg.model || "";
+            state.effort = msg.effort || "";
             renderModels();
             break;
+          case "title": showTitle(msg.title || ""); break;
           case "auth": onAuth(msg); break;
           case "claude": (msg.lines || []).forEach(onClaude); break;
           case "started": state.started = false; break;
@@ -862,7 +895,7 @@
             break;
           case "chats": showChats(msg.chats || []); break;
           case "loading_chat": clearChat(); add(el("div", "divider", "Opening the chat…")); break;
-          case "transcript": showTranscript(msg); break;
+          case "transcript": showTranscript(msg); showTitle(msg.title || ""); break;
           case "attachment": addAttachment({ media_type: msg.media_type, data: msg.data, name: msg.name }); break;
           case "error": setBusy(false); notice(msg.text, "error"); break;
           case "ask": if (state.busy) { state.queued = msg.text; notice("Claude is busy: your request goes next."); } else send(msg.text); break;

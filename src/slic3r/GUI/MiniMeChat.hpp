@@ -35,6 +35,8 @@ public:
     // a line Claude Code wrote (from its reader thread, through the GUI thread)
     void on_claude_lines(int run_id, std::vector<std::string> &&lines);
     void on_claude_exit(int run_id);
+    // gives the chat going on a name of its own (the rename_chat tool); returns what went wrong, or "" when it is done
+    static std::string rename_current(const std::string &title);
 
 private:
     void on_script_message(wxWebViewEvent &evt);
@@ -59,6 +61,8 @@ private:
     std::string                m_resume_cwd;
     bool                       m_resume_fork{false};
     std::string                m_model;
+    std::string                m_effort;       // Claude Code's --effort (thinking level); "" = its own choice
+    bool                       m_restart_next{false}; // the thinking level changed: start Claude Code again before the next message
     wxTimer                    m_sign_in_timer;
     int                        m_sign_in_polls{0};
 };
