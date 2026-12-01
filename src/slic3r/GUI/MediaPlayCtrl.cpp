@@ -278,6 +278,9 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
             }
         }
         if (m_last_state == wxMediaState::wxMEDIASTATE_PLAYING) {
+            // SliceOfMe: the local stream works: keep trying it first next time (not the cloud, which refuses MiniMe)
+            if (m_url.StartsWith("bambu:///local") || m_url.StartsWith("bambu:///rtsp"))
+                m_disable_lan = false;
             auto now = std::chrono::system_clock::now();
             if (m_play_timer <= now) {
                 m_play_timer = now + 1min;
@@ -437,7 +440,11 @@ void MediaPlayCtrl::Play()
 
     NetworkAgent *agent = wxGetApp().getAgent();
     std::string  agent_version = agent ? agent->get_version() : "";
-    if (m_lan_proto > MachineObject::LVL_Disable && (m_lan_mode || !m_remote_proto) && !m_disable_lan && !m_lan_ip.empty()) {
+    // SliceOfMe: the printer's own stream on the local network first whenever MiniMe knows its address and access code, also
+    // for a printer in cloud mode: Bambu's cloud video refuses MiniMe (403, it is not a Bambu-signed app). If it fails, the
+    // next try goes through the cloud as before.
+    const bool lan_known = !m_lan_ip.empty() && !m_lan_passwd.empty() && m_lan_passwd != "bblp";
+    if (m_lan_proto > MachineObject::LVL_Disable && (m_lan_mode || !m_remote_proto || lan_known) && !m_disable_lan && !m_lan_ip.empty()) {
         m_disable_lan = m_remote_proto && !m_lan_mode; // try remote next time
         std::string url;
         if (m_lan_proto == MachineObject::LVL_Local)

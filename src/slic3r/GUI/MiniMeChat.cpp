@@ -70,6 +70,11 @@ const char *CHAT_PROMPT =
     "- If MiniMe lacks something the user needs, say exactly what is missing so it can be added.\n"
     "- Change only what the user asked for, or what you proposed and they accepted. You cannot print or send anything to a "
     "printer.\n"
+    "- MiniMe skills (Skill tool) hold workflows that worked before: minime-split-for-printing, minime-magnets, "
+    "minime-plate-packing, minime-booleans-safely, minime-verify-before-done, minime-scripting. Use the one that fits before "
+    "planning such a job, and always minime-verify-before-done before you say a job is finished. Prefer MiniMe's tools (batch, "
+    "objects lists, slice_plates, profile, check_plate, pocket_blockers, overhangs) over scripts; if a script is needed, use "
+    "tools/minime.py.\n"
     "- Answer in the user's language, short and practical, in plain words; millimetres and grams; give print times like "
     "1 h 12 min. Use short lists and bold for the important number; no long reports.\n";
 
@@ -201,6 +206,33 @@ fs::path chat_dir()
     boost::system::error_code ec;
     fs::create_directories(dir, ec);
     return dir;
+}
+
+// copies MiniMe's chat skills (resources/minime_chat/skills/<name>/SKILL.md) to <chat folder>/.claude/skills and the script
+// helper to <chat folder>/tools, so Claude Code finds them in its working folder
+void install_chat_extras(const fs::path &dir)
+{
+    boost::system::error_code ec;
+    const fs::path src = path_of(resources_dir()) / "minime_chat";
+    if (!fs::is_directory(src, ec))
+        return;
+    auto copy_tree = [&ec](const fs::path &from, const fs::path &to) {
+        if (!fs::is_directory(from, ec))
+            return;
+        for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path rel = fs::relative(it->path(), from, ec);
+            const fs::path dst = to / rel;
+            if (fs::is_directory(it->path(), ec))
+                fs::create_directories(dst, ec);
+            else {
+                fs::create_directories(dst.parent_path(), ec);
+                fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec);
+            }
+            ec.clear();
+        }
+    };
+    copy_tree(src / "skills", dir / ".claude" / "skills");
+    copy_tree(src / "tools", dir / "tools");
 }
 
 // names given with rename_chat, by Claude Code session id (Claude Code's own chat files are not written by MiniMe)
@@ -413,6 +445,7 @@ ChatPanel::ChatPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY, wxDefaultPosi
     if (AppConfig *config = wxGetApp().app_config) {
         m_model  = config->get("minime_chat_model");
         m_effort = config->get("minime_chat_effort");
+        m_permissions = config->get("minime_chat_permissions");
     }
 
     m_sign_in_timer.SetOwner(this);
@@ -506,6 +539,7 @@ void ChatPanel::send_config()
               {"dark", wxGetApp().dark_mode()},
               {"model", m_model},
               {"effort", m_effort},
+              {"permissions", m_permissions},
               {"claude", claude.empty() ? json() : json(utf8(claude))},
               {"chat_dir", utf8(chat_dir())},
               {"session_id", m_session_id}};
@@ -589,6 +623,9 @@ void ChatPanel::start_claude(const std::string &resume_id, const std::string &cw
     if (!fs::is_directory(cwd, ec))
         cwd = dir;
 
+    // MiniMe's skills and script helper, fresh in the chat's folder each time (MiniMe owns these files)
+    install_chat_extras(dir);
+
     std::vector<std::wstring> args = {L"-p",
                                       L"--input-format", L"stream-json",
                                       L"--output-format", L"stream-json",
@@ -599,10 +636,15 @@ void ChatPanel::start_claude(const std::string &resume_id, const std::string &cw
                                       L"--mcp-config", mcp.wstring(),
                                       L"--strict-mcp-config",
                                       L"--append-system-prompt", boost::nowide::widen(CHAT_PROMPT),
-                                      L"--allowedTools", L"mcp__minime", L"Read", L"Glob", L"Grep", L"WebSearch", L"WebFetch", L"TodoWrite"};
+                                      L"--allowedTools", L"mcp__minime", L"Read", L"Glob", L"Grep", L"WebSearch", L"WebFetch", L"TodoWrite", L"Skill"};
     if (!m_model.empty()) {
         args.push_back(L"--model");
         args.push_back(boost::nowide::widen(m_model));
+    }
+    if (m_permissions == "auto") {
+        // Claude Code decides which actions are safe and asks only for the others (through MiniMe's prompt)
+        args.push_back(L"--permission-mode");
+        args.push_back(L"auto");
     }
     if (!m_effort.empty()) {
         // how hard Claude thinks: low, medium, high, xhigh, max
@@ -994,6 +1036,12 @@ void ChatPanel::on_script_message(wxWebViewEvent &evt)
         m_effort = msg.value("effort", "");
         if (AppConfig *config = wxGetApp().app_config)
             config->set("minime_chat_effort", m_effort);
+        if (m_run)
+            m_restart_next = true; // from the next message on
+    } else if (cmd == "set_permissions") {
+        m_permissions = msg.value("permissions", "");
+        if (AppConfig *config = wxGetApp().app_config)
+            config->set("minime_chat_permissions", m_permissions);
         if (m_run)
             m_restart_next = true; // from the next message on
     } else if (cmd == "open_link") {

@@ -62,6 +62,7 @@ private:
     bool                       m_resume_fork{false};
     std::string                m_model;
     std::string                m_effort;       // Claude Code's --effort (thinking level); "" = its own choice
+    std::string                m_permissions;  // Claude Code's --permission-mode: "" = ask, "auto" = Claude Code decides what is safe
     bool                       m_restart_next{false}; // the thinking level changed: start Claude Code again before the next message
     wxTimer                    m_sign_in_timer;
     int                        m_sign_in_polls{0};

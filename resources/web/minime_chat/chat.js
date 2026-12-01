@@ -41,7 +41,7 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"), scroll: $("scroll"), messages: $("messages"), empty: $("empty"), input: $("input"), send: $("btn-send"),
-    box: $("box"), attachments: $("attachments"), menu: $("menu"), models: $("models"), efforts: $("efforts"), account: $("account"),
+    box: $("box"), attachments: $("attachments"), menu: $("menu"), models: $("models"), efforts: $("efforts"), perms: $("perms"), account: $("account"),
     history: $("history"), historyBody: $("history-body"), gate: $("gate"), gateBody: $("gate-body"), modelChip: $("model-chip"),
     lightbox: $("lightbox"), lightboxImg: $("lightbox-img"),
   };
@@ -91,6 +91,13 @@
     { value: "high", label: "High", sub: "Careful" },
     { value: "xhigh", label: "Extra high", sub: "" },
     { value: "max", label: "Max", sub: "Deepest, slowest" },
+  ];
+
+  // who decides about actions like running a command: the user each time, or Claude Code's automatic mode (it asks only when
+  // something looks risky)
+  const PERMS = [
+    { value: "", label: "Ask me", sub: "Approve each command" },
+    { value: "auto", label: "Automatic", sub: "Safe steps run, risky ones ask" },
   ];
 
   const MODELS = [
@@ -795,6 +802,19 @@
     const eff = EFFORTS.find((x) => x.value === (state.effort || ""));
     els.modelChip.innerHTML = esc(modelLabel(state.model)) + (state.effort && eff ? " · " + esc(eff.label) : "") + icon("down");
     renderEfforts();
+    renderPerms();
+  }
+  function renderPerms() {
+    if (!els.perms) return;
+    els.perms.innerHTML = "";
+    PERMS.forEach((m) => {
+      const b = el("button", "menu-item");
+      b.setAttribute("role", "menuitemradio");
+      b.setAttribute("aria-checked", String(m.value === (state.permissions || "")));
+      b.innerHTML = '<span class="check">' + (m.value === (state.permissions || "") ? icon("check") : "") + "</span><span>" + esc(m.label) + '<span class="sub">' + esc(m.sub) + "</span></span>";
+      b.addEventListener("click", () => { state.permissions = m.value; post({ cmd: "set_permissions", permissions: m.value }); renderModels(); closeMenu(); });
+      els.perms.appendChild(b);
+    });
   }
   function renderEfforts() {
     if (!els.efforts) return;
@@ -878,6 +898,7 @@
             document.body.classList.toggle("dark", !!msg.dark);
             state.model = msg.model || "";
             state.effort = msg.effort || "";
+            state.permissions = msg.permissions || "";
             renderModels();
             break;
           case "title": showTitle(msg.title || ""); break;

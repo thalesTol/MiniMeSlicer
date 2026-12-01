@@ -40,6 +40,7 @@
 #include "libslic3r/QuadricEdgeCollapse.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/MeshBoolean.hpp"
+#include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Slicing.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 
@@ -89,6 +90,9 @@ struct Tool
 };
 
 const std::vector<Tool> &tools();
+json duplicate_part_ids(); // below, with the crash backup
+json tool_slice(const json &args);  // below
+ExPolygons object_solid_at(const ModelObject *mo, double z); // below
 
 std::atomic_bool s_stop{false};
 std::atomic_bool s_running{false};
@@ -952,6 +956,8 @@ json tool_delete(const json &args)
                 if (std::find(idxs.begin(), idxs.end(), idx) == idxs.end())
                     idxs.push_back(idx);
             }
+            // ObjectList deletes from the end of the list and expects it sorted: unsorted, it deleted the wrong objects and crashed
+            std::sort(idxs.begin(), idxs.end());
             close_gizmo();
             Plater::TakeSnapshot       snapshot(p, "Claude: delete objects");
             json                       names = json::array();
@@ -1272,6 +1278,40 @@ indexed_triangle_set make_shape(const json &args, const ModelObject *mo, const V
         its  = slab(outline, h);
         made = "text '" + str(args, "text", "") + "', " + mm(unscale<double>(b.size().x())) + " x " + mm(th) + " mm, " + mm(h) +
                " mm thick, font " + boost::filesystem::path(font_used).filename().string();
+    } else if (shape == "hull" || shape == "mesh") {
+        // 3D shapes from points [x, y, z] around (center x, center y, bottom_z_mm): hull = the convex solid around the points
+        // (wedges, ramps, angled cutters, chamfers); mesh = exactly these triangles (any closed solid)
+        if (!args.contains("points_mm") || !args["points_mm"].is_array() || args["points_mm"].size() < 4)
+            throw ToolError(shape + ": give 'points_mm', at least 4 [x, y, z] points around (0, 0, 0) = the middle at bottom_z_mm");
+        std::vector<Vec3f> pts;
+        for (const json &pt : args["points_mm"]) {
+            if (!pt.is_array() || pt.size() != 3 || !pt[0].is_number() || !pt[1].is_number() || !pt[2].is_number())
+                throw ToolError("each of 'points_mm' is [x, y, z] here");
+            pts.emplace_back(float(center.x() + pt[0].get<double>()), float(center.y() + pt[1].get<double>()), float(z0 + pt[2].get<double>()));
+        }
+        if (shape == "hull") {
+            its = its_convex_hull(pts);
+            if (its.indices.size() < 4)
+                throw ToolError("hull: the points are flat or in a line (no volume)");
+            made = "convex solid around " + std::to_string(pts.size()) + " points";
+        } else {
+            if (!args.contains("triangles") || !args["triangles"].is_array() || args["triangles"].size() < 4)
+                throw ToolError("mesh: give 'triangles', [[a, b, c], ...] point indexes, counter-clockwise seen from outside, closed");
+            its.vertices = pts;
+            for (const json &t : args["triangles"]) {
+                if (!t.is_array() || t.size() != 3)
+                    throw ToolError("each triangle is [a, b, c]");
+                stl_triangle_vertex_indices f(t[0].get<int>(), t[1].get<int>(), t[2].get<int>());
+                for (int k = 0; k < 3; ++k)
+                    if (f[k] < 0 || f[k] >= int(pts.size()))
+                        throw ToolError("triangle point " + std::to_string(f[k]) + " does not exist");
+                its.indices.push_back(f);
+            }
+            if (its_num_open_edges(its) > 0)
+                throw ToolError("mesh: the triangles do not close the solid (" + std::to_string(its_num_open_edges(its)) +
+                                " open edges); every edge must be shared by exactly two triangles");
+            made = "mesh with " + std::to_string(its.indices.size()) + " triangles";
+        }
     } else if (shape == "outline") {
         // the outline of an object (or one of its parts) at a height, made into a slab
         const ModelObject *src = mo;
@@ -1289,7 +1329,8 @@ indexed_triangle_set make_shape(const json &args, const ModelObject *mo, const V
         const double        inset = num(args, "inset_mm", 0.);
         if (h <= 0.)
             throw ToolError("give 'height_mm', the thickness of the slab");
-        ExPolygons outline = object_outline(src, at, src_part);
+        // the outline of what prints there: negative parts (holes, cut-outs) are subtracted unless only one part is asked for
+        ExPolygons outline = src_part >= 0 || flag(args, "ignore_negative_parts", false) ? object_outline(src, at, src_part) : object_solid_at(src, at);
         if (outline.empty())
             throw ToolError("nothing of that object is at z " + mm(at) + " mm");
         if (inset != 0.)
@@ -1337,9 +1378,29 @@ indexed_triangle_set make_shape(const json &args, const ModelObject *mo, const V
         made = "from " + boost::filesystem::path(path).filename().string() + " (" + mm(mb.size().x()) + " x " + mm(mb.size().y()) + " x " +
                mm(mb.size().z()) + " mm)";
     } else
-        throw ToolError("'shape' is box, rounded_box, cylinder, tube, cone, sphere, polygon, text, outline or file");
+        throw ToolError("'shape' is box, rounded_box, cylinder, tube, cone, sphere, polygon, text, hull, mesh, outline or file");
     if (its.indices.empty())
         throw ToolError("the shape came out empty");
+    // tilt: turn the solid about its middle around x, then y (angled cuts, chamfers, slanted pins); it keeps its middle and
+    // its bottom stays at bottom_z_mm unless keep_position (hull/mesh points stay where they were given)
+    if (args.contains("tilt_deg")) {
+        const json &t = args["tilt_deg"];
+        if (!t.is_array() || t.size() != 2 || !t[0].is_number() || !t[1].is_number())
+            throw ToolError("'tilt_deg' is [around x, around y] in degrees");
+        BoundingBoxf3 bb = bounding_box(its);
+        const Vec3d   c  = bb.center();
+        const Transform3d tr = Geometry::translation_transform(c) *
+                               Geometry::rotation_transform(Vec3d(t[0].get<double>() * M_PI / 180., t[1].get<double>() * M_PI / 180., 0.)) *
+                               Geometry::translation_transform(-c);
+        for (Vec3f &v : its.vertices)
+            v = (tr * v.cast<double>()).cast<float>();
+        if (!flag(args, "keep_position", false) && shape != "hull" && shape != "mesh") {
+            const double dz = z0 - bounding_box(its).min.z();
+            for (Vec3f &v : its.vertices)
+                v.z() += float(dz);
+        }
+        made += ", tilted " + std::to_string(int(std::round(t[0].get<double>()))) + "/" + std::to_string(int(std::round(t[1].get<double>()))) + " deg";
+    }
     return its;
 }
 
@@ -1347,8 +1408,8 @@ indexed_triangle_set make_shape(const json &args, const ModelObject *mo, const V
 json add_part_gui(const json &args)
 {
     const std::string type  = lower(str(args, "type", "part"));
-    if (type != "part" && type != "modifier" && type != "negative")
-        throw ToolError("'type' is part, modifier or negative");
+    if (type != "part" && type != "modifier" && type != "negative" && type != "support_blocker" && type != "support_enforcer")
+        throw ToolError("'type' is part, modifier, negative, support_blocker or support_enforcer");
     {
         Plater      *p       = plater();
         const int    obj_idx = find_object(args);
@@ -1373,10 +1434,14 @@ json add_part_gui(const json &args)
         // from plate to object coordinates
         mesh.transform(mo->instances.front()->get_matrix().inverse(), true);
         const ModelVolumeType vtype = type == "modifier" ? ModelVolumeType::PARAMETER_MODIFIER :
-                                      type == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : ModelVolumeType::MODEL_PART;
+                                      type == "negative" ? ModelVolumeType::NEGATIVE_VOLUME :
+                                      type == "support_blocker" ? ModelVolumeType::SUPPORT_BLOCKER :
+                                      type == "support_enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::MODEL_PART;
         ModelVolume *mv = mo->add_volume(std::move(mesh), vtype);
-        mv->name        = str(args, "name", type == "part" ? "Claude part" : type == "modifier" ? "Claude modifier" : "Claude hole");
-        if (args.contains("filament") && type != "negative") {
+        mv->name        = str(args, "name", type == "part" ? "Claude part" : type == "modifier" ? "Claude modifier" :
+                                               type == "support_blocker" ? "Claude support blocker" :
+                                               type == "support_enforcer" ? "Claude support enforcer" : "Claude hole");
+        if (args.contains("filament") && (type == "part" || type == "modifier")) {
             const int f = check_filament(int(num(args, "filament", 1)), false);
             mv->config.set_key_value("extruder", new ConfigOptionInt(f));
         }
@@ -1419,6 +1484,22 @@ json tool_add_part(const json &args)
         }
         return {{"added", added}, {"parts", last["parts"]}};
     });
+}
+
+// the printer's printable area on a plate, in plate world coordinates (the printable_area setting, moved to the plate)
+BoundingBoxf printable_area_world(int pi)
+{
+    BoundingBoxf bb;
+    const DynamicPrintConfig full = wxGetApp().preset_bundle->full_config();
+    if (const auto *area = full.option<ConfigOptionPoints>("printable_area"); area != nullptr)
+        for (const Vec2d &pt : area->values)
+            bb.merge(pt);
+    if (!bb.defined) {
+        const BoundingBoxf3 b3 = plater()->get_partplate_list().get_plate(pi)->get_build_volume();
+        return BoundingBoxf(Vec2d(b3.min.x(), b3.min.y()), Vec2d(b3.max.x(), b3.max.y()));
+    }
+    const Vec2d o = plate_origin(pi);
+    return BoundingBoxf(bb.min + o, bb.max + o);
 }
 
 // ------------------------------------------------------------------------------------------------ new objects, plates
@@ -1824,6 +1905,375 @@ json tool_batch(const json &args)
             {"note", "each call is its own undo step; check the result with get_scene, section or slice"}};
 }
 
+// what an object prints at a height: its solid parts minus its negative parts, in plate world coordinates
+ExPolygons object_solid_at(const ModelObject *mo, double z)
+{
+    ExPolygons solid, holes;
+    for (const ModelVolume *mv : mo->volumes) {
+        if (!mv->is_model_part() && !mv->is_negative_volume())
+            continue;
+        indexed_triangle_set its = mv->mesh().its;
+        const Transform3f    t   = (mo->instances.front()->get_matrix() * mv->get_matrix()).cast<float>();
+        for (Vec3f &v : its.vertices)
+            v = t * v;
+        const std::vector<ExPolygons> cut = slice_mesh_ex(its, std::vector<float>{float(z)});
+        if (!cut.empty())
+            append(mv->is_negative_volume() ? holes : solid, cut.front());
+    }
+    ExPolygons out = union_ex(solid);
+    if (!holes.empty())
+        out = diff_ex(out, union_ex(holes));
+    return out;
+}
+
+json tool_overhangs(const json &args)
+{
+    return on_gui([args]() -> json {
+        Plater            *p       = plater();
+        const int          obj_idx = find_object(args);
+        const ModelObject *mo      = p->model().objects[obj_idx];
+        const BoundingBoxf3 bb     = mo->instance_bounding_box(0);
+        const double step  = std::clamp(num(args, "step_mm", 0.2), 0.05, 2.);
+        const double angle = std::clamp(num(args, "angle_deg", 45.), 0., 89.);
+        const double min_a = std::max(0.01, num(args, "min_area_mm2", 1.));
+        const double z_min = std::max(bb.min.z() + step, num(args, "z_min_mm", bb.min.z() + step));
+        const double z_max = std::min(bb.max.z(), num(args, "z_max_mm", bb.max.z()));
+        const int    pi    = plate_of_instance(obj_idx, 0);
+        const Vec2d  o     = plate_origin(pi);
+        // how far a layer may stick out past the one below without support
+        const float  reach = float(scale_(step * std::tan(angle * M_PI / 180.)));
+        json         found = json::array();
+        ExPolygons   below = object_solid_at(mo, z_min - step * 0.5);
+        int          count = 0;
+        for (double z = z_min; z <= z_max - step * 0.25 && count < 400; z += step) {
+            const ExPolygons here = object_solid_at(mo, z + step * 0.5);
+            const ExPolygons out  = diff_ex(here, offset_ex(below, reach));
+            for (const ExPolygon &ex : out) {
+                const double a = ex.area() * SCALING_FACTOR * SCALING_FACTOR;
+                if (a < min_a)
+                    continue;
+                const BoundingBox b = get_extents(ex);
+                // the narrowest width: shrink until nothing is left (a bridge this short prints without support)
+                double lo = 0., hi = unscale<double>(std::min(b.size().x(), b.size().y()));
+                for (int it = 0; it < 12; ++it) {
+                    const double mid = (lo + hi) / 2.;
+                    if (offset_ex(ExPolygons{ex}, float(-scale_(mid / 2.))).empty())
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+                // how much of its edge rests on the layer below: all around = a ceiling over a pocket or slot (bridges if narrow),
+                // nothing = hanging over air, partly = a ledge out of a wall
+                const ExPolygons ring    = diff_ex(offset_ex(ExPolygons{ex}, reach + float(scale_(0.6))), offset_ex(ExPolygons{ex}, reach + float(scale_(0.05))));
+                double           ring_a  = 0., held_a = 0.;
+                for (const ExPolygon &r : ring)
+                    ring_a += r.area();
+                for (const ExPolygon &r : intersection_ex(ring, below))
+                    held_a += r.area();
+                const double held = ring_a > 0. ? held_a / ring_a : 0.;
+                const std::string kind = held > 0.85 ? "ceiling over a pocket or slot" : held < 0.05 ? "over nothing" : "ledge out of a wall";
+                const json box = json::array({r2(unscale<double>(b.min.x()) - o.x()), r2(unscale<double>(b.min.y()) - o.y()),
+                                              r2(unscale<double>(b.max.x()) - o.x()), r2(unscale<double>(b.max.y()) - o.y())});
+                // the same area on the layer before (a slope): one entry over a range of heights
+                bool merged = false;
+                for (json &f : found) {
+                    if (std::abs(f["z_mm"][1].get<double>() - r2(z - step)) > 1e-6 || f["kind"] != kind)
+                        continue;
+                    const json &fb = f["box_on_plate_mm"];
+                    if (fb[0].get<double>() <= box[2].get<double>() + 0.5 && box[0].get<double>() <= fb[2].get<double>() + 0.5 &&
+                        fb[1].get<double>() <= box[3].get<double>() + 0.5 && box[1].get<double>() <= fb[3].get<double>() + 0.5) {
+                        f["z_mm"][1]          = r2(z);
+                        f["area_mm2"]         = r2(std::max(f["area_mm2"].get<double>(), a));
+                        f["narrowest_mm"]     = r2(std::max(f["narrowest_mm"].get<double>(), hi));
+                        f["layers"]           = f["layers"].get<int>() + 1;
+                        f["box_on_plate_mm"]  = json::array({std::min(fb[0].get<double>(), box[0].get<double>()), std::min(fb[1].get<double>(), box[1].get<double>()),
+                                                             std::max(fb[2].get<double>(), box[2].get<double>()), std::max(fb[3].get<double>(), box[3].get<double>())});
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    found.push_back({{"z_mm", json::array({r2(z), r2(z)})}, {"area_mm2", r2(a)}, {"narrowest_mm", r2(hi)}, {"layers", 1},
+                                     {"box_on_plate_mm", box}, {"kind", kind}});
+                    ++count;
+                }
+            }
+            below = here;
+        }
+        return {{"object", mo->name}, {"step_mm", step}, {"angle_deg", angle}, {"regions", found},
+                {"how_to_read", "z_mm [from, to]: one entry over several layers is a slope; narrowest_mm is the area's narrowest width (the "
+                                "largest of its layers)"},
+                {"note", "areas that stick out more than angle_deg past the layer below (negative parts subtracted). Narrow ceilings "
+                         "(narrowest_mm under about 10) print as bridges; the rest needs supports, or a support_blocker part "
+                         "where supports would only fill a sealed pocket"}};
+    }, 180000);
+}
+
+// a support blocker over every sealed hole (negative part) of the objects that has none yet
+json tool_pocket_blockers(const json &args)
+{
+    const double margin    = std::clamp(num(args, "margin_mm", 0.3), 0., 5.);
+    const bool   sealed    = flag(args, "only_sealed", true);
+    return on_gui([args, margin, sealed]() -> json {
+        Plater          *p = plater();
+        std::vector<int> idxs;
+        if (args.contains("objects") && args["objects"].is_array())
+            for (const json &o : args["objects"])
+                idxs.push_back(find_object(json{{"object", o}}));
+        else if (args.contains("object"))
+            idxs.push_back(find_object(args));
+        else if (args.contains("plate")) {
+            const int pi = plate_arg(args);
+            for (size_t i = 0; i < p->model().objects.size(); ++i)
+                if (plate_of_instance(int(i), 0) == pi)
+                    idxs.push_back(int(i));
+        } else
+            throw ToolError("give 'object', 'objects' or 'plate'");
+        close_gizmo();
+        Plater::TakeSnapshot snapshot(p, "Claude: support blockers in pockets");
+        json out = json::array();
+        int  total = 0;
+        for (int idx : idxs) {
+            ModelObject        *mo  = p->model().objects[idx];
+            const BoundingBoxf3 obb = mo->instance_bounding_box(0);
+            const Transform3d   inst = mo->instances.front()->get_matrix();
+            std::vector<BoundingBoxf3> blockers;
+            for (const ModelVolume *mv : mo->volumes)
+                if (mv->is_support_blocker())
+                    blockers.push_back(part_box(mo, mv));
+            int added = 0, skipped = 0;
+            std::vector<const ModelVolume *> negs;
+            for (const ModelVolume *mv : mo->volumes)
+                if (mv->is_negative_volume())
+                    negs.push_back(mv);
+            for (const ModelVolume *mv : negs) {
+                const BoundingBoxf3 nb = part_box(mo, mv);
+                // sealed: closed above and below by the object (a pocket under a skin), not a hole open to the plate or the top
+                if (sealed && (nb.min.z() <= obb.min.z() + 0.05 || nb.max.z() >= obb.max.z() - 0.05)) {
+                    ++skipped;
+                    continue;
+                }
+                bool covered = false;
+                for (const BoundingBoxf3 &bb : blockers)
+                    if (bb.min.x() <= nb.center().x() && nb.center().x() <= bb.max.x() && bb.min.y() <= nb.center().y() &&
+                        nb.center().y() <= bb.max.y() && bb.min.z() <= nb.max.z() && nb.min.z() <= bb.max.z())
+                        covered = true;
+                if (covered)
+                    continue;
+                // round holes get a cylinder, the others a box, a little bigger than the hole
+                const Vec3d  s     = nb.size();
+                const bool   round = std::abs(s.x() - s.y()) < 0.05 * std::max(s.x(), s.y());
+                const double z0    = std::max(obb.min.z(), nb.min.z() - margin);
+                const double h     = nb.max.z() + margin - z0;
+                indexed_triangle_set its;
+                if (round) {
+                    its = extrude_outlines({ExPolygon(circle_polygon(nb.center().x(), nb.center().y(), s.x() / 2. + margin))}, z0, z0 + h);
+                } else {
+                    its = extrude_outlines({rounded_rect(s.x() + 2. * margin, s.y() + 2. * margin, 0., nb.center().x(), nb.center().y())}, z0, z0 + h);
+                }
+                TriangleMesh mesh(std::move(its));
+                mesh.transform(inst.inverse(), true);
+                ModelVolume *nv = mo->add_volume(std::move(mesh), ModelVolumeType::SUPPORT_BLOCKER);
+                nv->name        = "Pocket blocker";
+                blockers.push_back(part_box(mo, nv));
+                ++added;
+            }
+            if (added > 0) {
+                mo->invalidate_bounding_box();
+                wxGetApp().obj_list()->add_volumes_to_object_in_list(size_t(idx));
+                p->changed_object(idx);
+            }
+            total += added;
+            json r = {{"object", mo->name}, {"blockers_added", added}, {"holes", int(negs.size())}};
+            if (skipped > 0)
+                r["open_holes_skipped"] = skipped;
+            out.push_back(r);
+        }
+        if (total > 0)
+            p->set_plater_dirty(true);
+        return {{"objects", out}, {"blockers_added", total},
+                {"note", "one support_blocker per sealed hole, a little bigger than the hole; slice to see the support grams drop"}};
+    }, 120000);
+}
+
+// slices several plates one after another and gives one table
+json tool_slice_plates(const json &args)
+{
+    std::vector<int> plates;
+    const int        count = on_gui([]() -> json { return plater()->get_partplate_list().get_plate_count(); }).get<int>();
+    if (args.contains("plates") && args["plates"].is_array()) {
+        for (const json &p : args["plates"])
+            if (p.is_number_integer() && p.get<int>() >= 0 && p.get<int>() < count)
+                plates.push_back(p.get<int>());
+    } else
+        for (int i = 0; i < count; ++i)
+            plates.push_back(i);
+    if (plates.empty())
+        throw ToolError("give 'plates', a list of plate numbers (or leave it out for all)");
+    const auto start  = std::chrono::steady_clock::now();
+    const int  budget = std::clamp(int(num(args, "max_seconds", 240)), 30, 600);
+    json       rows   = json::array();
+    std::vector<int> left;
+    for (size_t k = 0; k < plates.size(); ++k) {
+        const int p = plates[k];
+        json      r;
+        for (;;) {
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (elapsed > budget) {
+                r = {{"state", "not sliced: out of time"}};
+                break;
+            }
+            try {
+                r = tool_slice(json{{"plate", p}, {"wait_seconds", 45}});
+            } catch (const std::exception &e) {
+                r = {{"error", e.what()}};
+                break;
+            }
+            if (!r.contains("state"))
+                break;
+        }
+        if (r.contains("state")) {
+            for (size_t m = k; m < plates.size(); ++m)
+                left.push_back(plates[m]);
+            break;
+        }
+        json row = {{"plate", p}};
+        for (const char *key : {"print_time", "support_print_time", "filament_g", "filament_breakdown_g", "error"})
+            if (r.contains(key))
+                row[key] = r[key];
+        if (r.contains("warnings")) {
+            json w = json::array();
+            for (const json &x : r["warnings"])
+                if (x.value("message", "").find("timelapse") == std::string::npos)
+                    w.push_back(x.value("message", ""));
+            if (!w.empty())
+                row["warnings"] = w;
+        }
+        rows.push_back(row);
+    }
+    json j = {{"plates", rows}};
+    if (!left.empty())
+        j["not_sliced_yet"] = {{"plates", left}, {"what_to_do", "call slice_plates again with these plates"}};
+    return j;
+}
+
+// the footprint an object prints (holes subtracted), from several heights
+ExPolygons object_footprint(const ModelObject *mo)
+{
+    const BoundingBoxf3 bb = mo->instance_bounding_box(0);
+    ExPolygons          all;
+    const int           n  = 12;
+    for (int k = 0; k < n; ++k) {
+        const double z = bb.min.z() + (bb.size().z() * (k + 0.5)) / n;
+        append(all, object_solid_at(mo, z));
+    }
+    append(all, object_solid_at(mo, bb.min.z() + 0.1));
+    return union_ex(all);
+}
+
+// gaps between the objects of a plate and objects outside its printable area
+json tool_check_plate(const json &args)
+{
+    const double min_gap = std::max(0., num(args, "min_gap_mm", 2.));
+    return on_gui([args, min_gap]() -> json {
+        Plater        *p     = plater();
+        PartPlateList &plates = p->get_partplate_list();
+        const int      pi     = plate_arg(args);
+        const BoundingBoxf area = printable_area_world(pi);
+        const Vec2d    o      = plate_origin(pi);
+        struct Item { int idx; std::string name; ExPolygons fp; BoundingBox bb; };
+        std::vector<Item> items;
+        for (size_t i = 0; i < p->model().objects.size(); ++i)
+            if (plate_of_instance(int(i), 0) == pi) {
+                const ModelObject *mo = p->model().objects[i];
+                ExPolygons fp = object_footprint(mo);
+                items.push_back({int(i), mo->name, fp, get_extents(fp)});
+            }
+        json problems = json::array(), close = json::array();
+        // outside the printable area
+        const Polygon plate_rect({Point(scaled(area.min.x()), scaled(area.min.y())), Point(scaled(area.max.x()), scaled(area.min.y())),
+                                  Point(scaled(area.max.x()), scaled(area.max.y())), Point(scaled(area.min.x()), scaled(area.max.y()))});
+        for (const Item &it : items) {
+            const ExPolygons outside = diff_ex(it.fp, ExPolygons{ExPolygon(plate_rect)});
+            double a = 0.;
+            for (const ExPolygon &ex : outside)
+                a += ex.area() * SCALING_FACTOR * SCALING_FACTOR;
+            if (a > 0.5)
+                problems.push_back({{"object", it.name}, {"outside_printable_area_mm2", r2(a)}});
+        }
+        // gaps between neighbours (footprints at all heights, holes subtracted): an L-shaped piece can nest in another
+        const float probe = float(scale_(min_gap));
+        for (size_t a = 0; a < items.size(); ++a)
+            for (size_t b = a + 1; b < items.size(); ++b) {
+                BoundingBox ba = items[a].bb, bbx = items[b].bb;
+                ba.offset(probe);
+                if (!ba.overlap(bbx))
+                    continue;
+                const ExPolygons touching = intersection_ex(offset_ex(items[a].fp, probe), items[b].fp);
+                if (touching.empty())
+                    continue;
+                const bool overlap = !intersection_ex(items[a].fp, items[b].fp).empty();
+                // the gap: grow A until it reaches B
+                double lo = 0., hi = min_gap;
+                if (!overlap)
+                    for (int k = 0; k < 10; ++k) {
+                        const double mid = (lo + hi) / 2.;
+                        if (intersection_ex(offset_ex(items[a].fp, float(scale_(mid))), items[b].fp).empty())
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                const BoundingBox nb = get_extents(touching);
+                json j = {{"objects", json::array({items[a].name, items[b].name})}, {"gap_mm", overlap ? 0. : r2(hi)},
+                          {"where_on_plate_mm", json::array({r2(unscale<double>(nb.min.x()) - o.x()), r2(unscale<double>(nb.min.y()) - o.y()),
+                                                             r2(unscale<double>(nb.max.x()) - o.x()), r2(unscale<double>(nb.max.y()) - o.y())})}};
+                if (overlap)
+                    j["overlap"] = true;
+                (overlap ? problems : close).push_back(j);
+            }
+        return {{"plate", pi}, {"objects", items.size()}, {"problems", problems}, {"closer_than_min_gap", close}, {"min_gap_mm", min_gap},
+                {"note", "footprints are what prints (holes subtracted) at 12 heights; after slicing, also read the slice warnings "
+                         "(e.g. conflicts of G-code paths)"}};
+    }, 180000);
+}
+
+// the printed area of an object at heights (holes subtracted): proves a piece is hollow where it should be
+json tool_profile(const json &args)
+{
+    return on_gui([args]() -> json {
+        Plater            *p  = plater();
+        const int          oi = find_object(args);
+        const ModelObject *mo = p->model().objects[oi];
+        const BoundingBoxf3 bb = mo->instance_bounding_box(0);
+        std::vector<double> zs;
+        if (args.contains("heights_mm") && args["heights_mm"].is_array())
+            for (const json &z : args["heights_mm"])
+                zs.push_back(z.get<double>());
+        else {
+            const int n = std::clamp(int(num(args, "count", 12)), 2, 60);
+            for (int k = 0; k < n; ++k)
+                zs.push_back(bb.min.z() + bb.size().z() * (k + 0.5) / n);
+        }
+        json rows = json::array();
+        for (double z : zs) {
+            const ExPolygons s = object_solid_at(mo, z);
+            double a = 0.;
+            int    holes = 0;
+            for (const ExPolygon &ex : s) {
+                a += ex.area() * SCALING_FACTOR * SCALING_FACTOR;
+                holes += int(ex.holes.size());
+            }
+            const BoundingBox b = get_extents(s);
+            json r = {{"z_mm", r2(z)}, {"area_mm2", r2(a)}, {"islands", s.size()}, {"holes", holes}};
+            if (!s.empty())
+                r["size_mm"] = json::array({r2(unscale<double>(b.size().x())), r2(unscale<double>(b.size().y()))});
+            rows.push_back(r);
+        }
+        return {{"object", mo->name}, {"profile", rows},
+                {"note", "printed area at each height, negative parts subtracted, as the slicer cuts them"}};
+    }, 120000);
+}
+
 json tool_list_fonts(const json &args)
 {
     const std::vector<std::string> names = MiniMe::font_names(str(args, "query", ""), size_t(std::clamp(int(num(args, "limit", 60)), 1, 500)));
@@ -1996,8 +2446,49 @@ TriangleMesh part_mesh(const ModelVolume *mv)
     return m;
 }
 
-// A = A op B, with CGAL, then MCUT if CGAL gives up
+// A = A op B, with CGAL, then MCUT if CGAL gives up. Both meshes must be closed solids: on open or broken meshes the boolean
+// libraries crashed MiniMe, "succeeded" without cutting, or merged instead of subtracting.
+TriangleMesh mesh_boolean_raw(const TriangleMesh &a, const TriangleMesh &b, const std::string &op);
+
 TriangleMesh mesh_boolean(const TriangleMesh &a, const TriangleMesh &b, const std::string &op)
+{
+    auto check_closed = [](const TriangleMesh &m, const char *which) {
+        const size_t open = its_num_open_edges(m.its);
+        if (open > 0)
+            throw ToolError(std::string(which) + " has " + std::to_string(open) +
+                            " open edges: a boolean on it is unsafe (it can crash MiniMe or cut nothing). Run repair_object, then try "
+                            "again; if it stays open, keep the negative part as it is (it cuts when slicing all the same)");
+    };
+    check_closed(a, "the part");
+    check_closed(b, "the other part");
+    if (op != "union" && !BoundingBoxf3(a.bounding_box()).intersects(b.bounding_box()))
+        throw ToolError("the two parts do not touch: nothing to " + op + ", nothing changed");
+    const double va = std::abs(its_volume(a.its)), vb = std::abs(its_volume(b.its));
+    TriangleMesh r  = mesh_boolean_raw(a, b, op);
+    // the result must make sense, or nothing changes
+    const double vr   = std::abs(its_volume(r.its));
+    const double tol  = 0.002 * std::max(va, 1.);
+    const size_t open = its_num_open_edges(r.its);
+    std::string  why;
+    if (r.empty())
+        why = "the result is empty";
+    else if (op == "subtract" && vr > va + tol)
+        why = "the result is bigger than the part (it merged instead of cutting)";
+    else if (op == "subtract" && vr > va - tol && BoundingBoxf3(a.bounding_box()).intersects(b.bounding_box()))
+        why = "nothing was cut although the parts overlap";
+    else if (op == "union" && vr + tol < std::max(va, vb))
+        why = "the result is smaller than one of the parts";
+    else if (op == "intersect" && vr > std::min(va, vb) + tol)
+        why = "the result is bigger than the overlap can be";
+    else if (open > 0)
+        why = "the result is not a closed solid (" + std::to_string(open) + " open edges)";
+    if (!why.empty())
+        throw ToolError("the boolean was refused, nothing changed: " + why + ". Keep the negative part as a cut-out (the slicer "
+                        "cuts it all the same), or repair_object and try again");
+    return r;
+}
+
+TriangleMesh mesh_boolean_raw(const TriangleMesh &a, const TriangleMesh &b, const std::string &op)
 {
     try {
         TriangleMesh r = a;
@@ -2296,9 +2787,79 @@ json tool_repair(const json &args)
 // ---------------------------------------------------------------------------------------------------------------------
 // tools
 
-json tool_get_scene(const json &)
+json get_scene_full();
+
+// a short scene: one line per object (plate, box, part counts by type, holes without a support blocker, warnings), for
+// checking big projects without reading every part
+json tool_get_scene(const json &args)
 {
-    return on_gui([]() -> json {
+    json j = on_gui([]() -> json { return get_scene_full(); });
+    const bool summary = flag(args, "summary", false);
+    std::set<std::string> want;
+    if (args.contains("objects") && args["objects"].is_array())
+        for (const json &o : args["objects"])
+            want.insert(o.is_string() ? o.get<std::string>() : std::to_string(o.get<int>()));
+    const int only_plate = args.contains("plate") && args["plate"].is_number_integer() ? args["plate"].get<int>() : -1;
+    if (!summary && want.empty() && only_plate < 0)
+        return j;
+    json objs = json::array();
+    for (const json &o : j["objects"]) {
+        const int plate = o["instances"].empty() ? -1 : o["instances"][0].value("plate", -1);
+        if (only_plate >= 0 && plate != only_plate)
+            continue;
+        if (!want.empty() && want.count(o.value("name", "")) == 0 && want.count(std::to_string(o.value("index", -1))) == 0)
+            continue;
+        if (!summary) {
+            objs.push_back(o);
+            continue;
+        }
+        std::map<std::string, int> types;
+        int  errors = 0, negatives = 0, blocked = 0;
+        json negs = json::array(), blocks = json::array();
+        for (const json &pt : o["parts"]) {
+            const std::string t = pt.value("type", "");
+            ++types[t];
+            if (pt.contains("mesh_errors"))
+                ++errors;
+            if (t == "negative")
+                negs.push_back(pt["box_on_plate_mm"]);
+            if (t == "support_blocker")
+                blocks.push_back(pt["box_on_plate_mm"]);
+        }
+        // holes with no support blocker over them
+        for (const json &n : negs) {
+            ++negatives;
+            for (const json &bl : blocks)
+                if (bl["min"][0].get<double>() <= n["max"][0].get<double>() && n["min"][0].get<double>() <= bl["max"][0].get<double>() &&
+                    bl["min"][1].get<double>() <= n["max"][1].get<double>() && n["min"][1].get<double>() <= bl["max"][1].get<double>() &&
+                    bl["min"][2].get<double>() <= n["max"][2].get<double>() && n["min"][2].get<double>() <= bl["max"][2].get<double>()) {
+                    ++blocked;
+                    break;
+                }
+        }
+        json s = {{"index", o["index"]}, {"name", o["name"]}, {"plate", plate}, {"filament", o["filament"]},
+                  {"size_mm", o["instances"].empty() ? json() : o["instances"][0]["size_mm"]},
+                  {"bbox_min_on_plate_mm", o["instances"].empty() ? json() : o["instances"][0]["bbox_min_on_plate_mm"]},
+                  {"parts_by_type", types}};
+        if (negatives > 0)
+            s["holes_without_support_blocker"] = negatives - blocked;
+        if (errors > 0)
+            s["parts_with_mesh_errors"] = errors;
+        if (o.contains("variable_layer_height"))
+            s["variable_layer_height"] = true;
+        if (o.contains("setting_overrides") && !o["setting_overrides"].empty())
+            s["setting_overrides"] = o["setting_overrides"];
+        objs.push_back(s);
+    }
+    j["objects"] = objs;
+    if (summary)
+        j["note"] = "summary: get_scene with 'objects' (and no summary) gives every part of those objects";
+    return j;
+}
+
+json get_scene_full()
+{
+    {
         Plater             *p      = plater();
         Model              &model  = p->model();
         PartPlateList      &plates = p->get_partplate_list();
@@ -2454,6 +3015,10 @@ json tool_get_scene(const json &)
             jobjs.push_back(jo);
         }
         j["objects"] = jobjs;
+        if (const json dup = duplicate_part_ids(); !dup.empty())
+            j["integrity_warning"] = {{"objects_with_parts_sharing_an_id", dup},
+                                      {"what_to_do", "these objects can crash MiniMe when sliced: ask the user to save the project and open it "
+                                                     "again (loading gives every part its own id)"}};
         j["coordinates"] = "mm; x/y on a plate are measured from that plate's origin (its front left corner on most printers; "
                            "printable_area_on_plate_mm says where the printable area is), z is the height above the plate";
         j["how_filaments_work"] = "A part prints with its own filament (or the object's) where it is not painted; painted triangles print "
@@ -2463,7 +3028,7 @@ json tool_get_scene(const json &)
                                   "with the smaller box wins. Negative parts always cut. Use the layers tool after slicing to see which "
                                   "filaments each layer really prints.";
         return j;
-    });
+    }
 }
 
 // the 3D view (or the sliced preview) as a PNG image
@@ -2911,6 +3476,34 @@ json tool_transform_object(const json &args)
         mo->invalidate_bounding_box();
         // standing on the plate (MiniMe's own update lets objects sink into it)
         mo->ensure_on_bed(false);
+        if (args.contains("align_to_plate")) {
+            // against a corner or an edge of the plate's printable area, margin_mm away from it
+            const std::string where  = lower(str(args, "align_to_plate", "center"));
+            const double      margin = num(args, "margin_mm", 1.);
+            const int         pi     = plate_of_instance(obj_idx, inst_idx);
+            const BoundingBoxf  area = printable_area_world(pi);
+            const BoundingBoxf3 bb   = mo->instance_bounding_box(inst_idx);
+            Vec3d off = inst->get_offset();
+            const bool left = where.find("left") != std::string::npos, right = where.find("right") != std::string::npos;
+            const bool front = where.find("front") != std::string::npos, back = where.find("back") != std::string::npos;
+            if (!left && !right && !front && !back && where != "center")
+                throw ToolError("'align_to_plate' is front_left, front_right, back_left, back_right, front, back, left, right or center");
+            // x: against the left or right edge, else in the middle; y: against the front or back edge, else in the middle
+            if (left)
+                off.x() += area.min.x() + margin - bb.min.x();
+            else if (right)
+                off.x() += area.max.x() - margin - bb.max.x();
+            else
+                off.x() += area.center().x() - bb.center().x();
+            if (front)
+                off.y() += area.min.y() + margin - bb.min.y();
+            else if (back)
+                off.y() += area.max.y() - margin - bb.max.y();
+            else
+                off.y() += area.center().y() - bb.center().y();
+            inst->set_offset(off);
+            mo->invalidate_bounding_box();
+        }
         p->changed_object(obj_idx);
         p->get_partplate_list().notify_instance_update(obj_idx, inst_idx);
         wxGetApp().obj_list()->update_info_items(size_t(obj_idx));
@@ -3398,10 +3991,12 @@ json tool_section(const json &args)
         const Vec2d  o        = plate_origin(pi);
         // plate coordinates, turned so that the plane is horizontal: x -> (y, z) at x; y -> (z, x) at y (both keep the
         // mesh's orientation)
-        ExPolygons all;
+        ExPolygons all, cutouts;
+        const bool with_holes = !flag(args, "ignore_negative_parts", false);
         for (size_t vi = 0; vi < mo->volumes.size(); ++vi) {
             const ModelVolume *mv = mo->volumes[vi];
-            if (!mv->is_model_part() || (only >= 0 && int(vi) != only))
+            const bool         neg = mv->is_negative_volume() && with_holes;
+            if (!(mv->is_model_part() || neg) || (only >= 0 && int(vi) != only && !neg))
                 continue;
             indexed_triangle_set its = mv->mesh().its;
             const Transform3d    t   = mo->instances.front()->get_matrix() * mv->get_matrix();
@@ -3412,11 +4007,14 @@ json tool_section(const json &args)
             }
             const std::vector<ExPolygons> cut = slice_mesh_ex(its, std::vector<float>{float(at)});
             if (!cut.empty())
-                append(all, cut.front());
+                append(neg ? cutouts : all, cut.front());
         }
+        // what prints: the solid parts minus the negative parts (holes, pockets, cut-outs), as the slicer does
         all = union_ex(all);
+        if (!cutouts.empty())
+            all = diff_ex(all, union_ex(cutouts));
         if (all.empty())
-            throw ToolError("the plane does not cross the object there");
+            throw ToolError("the plane does not cross the object there (or only its holes)");
         // back to (first axis, second axis) as named below
         if (plane == "y")
             for (ExPolygon &ex : all) {
@@ -3681,6 +4279,8 @@ json tool_copy_parts(const json &args)
         for (ModelVolume *sv : src) {
             const Transform3d m  = ib * t * ia * sv->get_matrix();
             ModelVolume      *nv = B->add_volume(*sv);
+            // a copy keeps the original's id; two parts with one id in an object crash the slicer's model sync
+            nv->set_new_unique_id();
             if (nv->is_model_part())
                 nv->ensure_part_guid(true);
             nv->set_transformation(Geometry::Transformation(m));
@@ -4526,6 +5126,63 @@ void mark_seen()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// the crash backup
+
+// What an object is made of: its parts, their meshes, types and places. When it changes, MiniMe's crash backup must save the
+// object's meshes again; the tools change parts directly, and a backup with old meshes under a new part list mixed parts up
+// when MiniMe restored it after a crash.
+std::map<size_t, size_t> object_fingerprints()
+{
+    std::map<size_t, size_t> out;
+    for (const ModelObject *mo : plater()->model().objects) {
+        size_t h = std::hash<size_t>()(mo->volumes.size());
+        auto   mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        for (const ModelVolume *mv : mo->volumes) {
+            mix(mv->id().id);
+            mix(size_t(&mv->mesh()));
+            mix(mv->mesh().its.indices.size());
+            mix(size_t(mv->type()));
+            const Transform3d &m = mv->get_matrix();
+            for (int k = 0; k < 16; ++k)
+                mix(std::hash<double>()(std::round(m.data()[k] * 1e6)));
+        }
+        out[mo->id().id] = h;
+    }
+    return out;
+}
+
+void save_changed_for_backup(const std::map<size_t, size_t> &before)
+{
+    const std::map<size_t, size_t> after = object_fingerprints();
+    bool any = false;
+    for (ModelObject *mo : plater()->model().objects) {
+        const auto b = before.find(mo->id().id);
+        const auto a = after.find(mo->id().id);
+        if (a != after.end() && (b == before.end() || b->second != a->second)) {
+            Slic3r::save_object_mesh(*mo);
+            any = true;
+        }
+    }
+    if (any || before.size() != after.size())
+        Slic3r::backup_soon();
+}
+
+// parts that share an id inside one object (made by copies in older versions): the slicer cannot tell them apart
+json duplicate_part_ids()
+{
+    json out = json::array();
+    for (const ModelObject *mo : plater()->model().objects) {
+        std::set<size_t> seen;
+        for (const ModelVolume *mv : mo->volumes)
+            if (!seen.insert(mv->id().id).second) {
+                out.push_back(mo->name);
+                break;
+            }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // the tool list
 
 const std::vector<Tool> &tools()
@@ -4543,7 +5200,10 @@ const std::vector<Tool> &tools()
             "with position, size, rotation, scale, filament, setting overrides and height ranges, and every part of every object with its "
             "type, filament, box and z range on the plate, painted filaments (with their z range) and mesh errors. Call this first, and "
             "again after changes to check them.",
-            R"J({"type": "object", "properties": {}})J", tool_get_scene);
+            R"J({"type": "object", "properties": {
+                "summary": {"type": "boolean", "description": "one line per object (plate, box, parts by type, holes without a support blocker, warnings) - for big projects"},
+                "objects": {"type": "array", "items": {"type": ["integer", "string"]}, "description": "only these objects"},
+                "plate": {"type": "integer", "description": "only the objects on this plate"}}})J", tool_get_scene);
         add("render_view", "A picture of MiniMe's 3D view or of the sliced preview (toolpaths, supports) as MiniMe draws it. Use it to check results.",
             R"J({"type": "object", "properties": {
                 "view": {"type": "string", "enum": ["iso", "top", "bottom", "front", "rear", "left", "right", "keep"], "description": "camera direction; keep = as the user left it"},
@@ -4583,6 +5243,8 @@ const std::vector<Tool> &tools()
                 "center_on_plate_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y]: put the middle of the object here"},
                 "plate": {"type": "integer", "description": "move it to this plate (the plate count = a new plate): at center_on_plate_mm, else the plate's middle or the nearest free spot"},
                 "name": {"type": "string", "description": "rename the object (made unique)"},
+                "align_to_plate": {"type": "string", "enum": ["front_left", "front_right", "back_left", "back_right", "front", "back", "left", "right", "center"], "description": "put it against that corner / edge of the printable area (after turning), margin_mm away"},
+                "margin_mm": {"type": "number", "description": "with align_to_plate, default 1"},
                 "move_by_mm": {"type": "array", "items": {"type": "number"}, "description": "[x, y] or [x, y, z]"},
                 "rotation_deg": {"type": "array", "items": {"type": "number"}, "description": "absolute [x, y, z] rotation"},
                 "rotate_z_by_deg": {"type": "number"},
@@ -4728,14 +5390,19 @@ const std::vector<Tool> &tools()
         add("add_part",
             "Adds a part (or a modifier or a negative part) to an object at an exact place (one undo step): a box, a rounded box, a "
             "cylinder, a tube (ring), a cone, a sphere, a polygon (any flat outline), text in a font (raised, or engraved as a negative "
-            "part), a slab with the outline of an object or part at a height (optionally inset), or an .stl/.obj file. Give it a "
+            "part), a hull (the convex 3D solid around points: wedges, ramps, angled cutters) or a mesh (any closed solid from "
+            "points and triangles), a slab with the outline of an object or part at a height (optionally inset), or an .stl/.obj "
+            "file; tilt_deg turns it. Types: part, negative (cuts), modifier, support_blocker, support_enforcer. Give parts a "
             "filament. Use this to make a core, a plate or a backing in another color instead of writing files. With 'parts', adds "
             "several in one undo step (e.g. boxes, pins and their holes).",
             R"J({"type": "object", "properties": {"object": $OBJ,
-                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "outline", "file"]},
-                "type": {"type": "string", "enum": ["part", "modifier", "negative"]},
+                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "hull", "mesh", "outline", "file"]},
+                "triangles": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}, "description": "mesh: [[a, b, c], ...] indexes into points_mm, a closed solid"},
+                "tilt_deg": {"type": "array", "items": {"type": "number"}, "description": "turn the shape about its middle: [around x, around y] degrees (angled cuts, chamfers)"},
+                "keep_position": {"type": "boolean", "description": "with tilt_deg: do not set the bottom back to bottom_z_mm"},
+                "type": {"type": "string", "enum": ["part", "modifier", "negative", "support_blocker", "support_enforcer"], "description": "support_blocker / support_enforcer: no supports / supports inside this shape (e.g. a cylinder in a sealed magnet pocket)"},
                 "size_mm": {"type": "array", "items": {"type": "number"}, "description": "box/rounded_box: [x, y, z]; cylinder: [diameter, height]; tube (a ring, e.g. a keyring loop): [outer d, inner d, height]; cone: [bottom d, top d (0 = point), height]; sphere: [d]"},
-                "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "polygon: [[x, y], ...] corners around (0, 0) - any flat outline, then height_mm thick"},
+                "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "polygon: [[x, y], ...] corners around (0, 0), then height_mm thick; hull / mesh: [[x, y, z], ...] around (0, 0) at bottom_z_mm - hull makes the convex solid around them (wedges, ramps, angled cutters)"},
                 "text": {"type": "string", "description": "text: the letters (a line break for more lines)"},
                 "font": {"type": "string", "description": "text: font name (list_fonts) or a .ttf/.otf file; default a bold sans font"},
                 "text_height_mm": {"type": "number", "description": "text: height of the whole text block (default 8)"},
@@ -4759,8 +5426,10 @@ const std::vector<Tool> &tools()
             "sphere, polygon, text, file...) on a plate (the plate count = a new plate), at center_on_plate_mm or the plate's middle / "
             "nearest free spot. Then add_part adds more shapes, holes and text to it.",
             R"J({"type": "object", "properties": {
-                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "outline", "file"]},
+                "shape": {"type": "string", "enum": ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "polygon", "text", "hull", "mesh", "outline", "file"]},
                 "size_mm": {"type": "array", "items": {"type": "number"}, "description": "as add_part"},
+                "triangles": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                "tilt_deg": {"type": "array", "items": {"type": "number"}},
                 "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "polygon: [[x, y], ...] around (0, 0)"},
                 "height_mm": {"type": "number", "description": "polygon, text, outline: thickness"},
                 "corner_radius_mm": {"type": "number"},
@@ -4868,6 +5537,42 @@ const std::vector<Tool> &tools()
                 "calls": {"type": "array", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}},
                 "stop_on_error": {"type": "boolean"}, "full_results": {"type": "boolean"}}, "required": ["calls"]})J",
             tool_batch);
+        add("overhangs",
+            "Finds where an object overhangs: steps up through it (negative parts subtracted) and lists every area that sticks out "
+            "more than angle_deg past the layer below, with its height, area, narrowest width and box - over nothing, or a ceiling "
+            "over a pocket or slot. Use it to decide where supports, support blockers or enforcers go, instead of scripts.",
+            R"J({"type": "object", "properties": {"object": $OBJ,
+                "step_mm": {"type": "number", "description": "layer step, default 0.2"},
+                "angle_deg": {"type": "number", "description": "allowed overhang angle, default 45"},
+                "min_area_mm2": {"type": "number", "description": "ignore smaller areas, default 1"},
+                "z_min_mm": {"type": "number"}, "z_max_mm": {"type": "number"}}, "required": ["object"]})J",
+            tool_overhangs);
+        add("pocket_blockers",
+            "Puts a support blocker over every sealed hole (negative part closed above and below: magnet pockets, pin tunnels) of "
+            "an object, several objects or a whole plate that has none yet - a cylinder for round holes, a box for the others, "
+            "margin_mm bigger. One step instead of placing blockers one by one.",
+            R"J({"type": "object", "properties": {"object": $OBJ, "objects": {"type": "array", "items": {"type": ["integer", "string"]}},
+                "plate": {"type": "integer"}, "margin_mm": {"type": "number", "description": "default 0.3"},
+                "only_sealed": {"type": "boolean", "description": "default true: skip holes open to the plate or the top"}}})J",
+            tool_pocket_blockers);
+        add("slice_plates",
+            "Slices several plates (or all) one after another and returns one table: time, grams by kind (model, support, purge, "
+            "tower) and warnings per plate. Use it instead of slicing plates one by one.",
+            R"J({"type": "object", "properties": {"plates": {"type": "array", "items": {"type": "integer"}, "description": "default all"},
+                "max_seconds": {"type": "integer", "description": "time budget, default 240; plates not reached are listed"}}})J",
+            tool_slice_plates);
+        add("check_plate",
+            "Checks a plate before printing: objects outside the printable area, objects that overlap, and neighbours closer than "
+            "min_gap_mm, using what really prints at many heights (holes subtracted), so nested L-shaped pieces are judged right.",
+            R"J({"type": "object", "properties": {"plate": {"type": "integer"}, "min_gap_mm": {"type": "number", "description": "default 2"}}})J",
+            tool_check_plate);
+        add("profile",
+            "The printed area of an object at several heights (negative parts subtracted, as the slicer cuts them): use it to "
+            "check that a piece is hollow where it should be, or that a cut or a bake worked, without scripts.",
+            R"J({"type": "object", "properties": {"object": $OBJ,
+                "heights_mm": {"type": "array", "items": {"type": "number"}}, "count": {"type": "integer", "description": "evenly spaced heights, default 12"}},
+                "required": ["object"]})J",
+            tool_profile);
         add("list_fonts", "Fonts on this computer for text (add_part / create_object shape=text).",
             R"J({"type": "object", "properties": {"query": {"type": "string", "description": "part of the name, e.g. 'bold' or 'impact'"}, "limit": {"type": "integer"}}})J",
             tool_list_fonts);
@@ -5068,13 +5773,19 @@ const char *INSTRUCTIONS =
     "separate pieces into objects or parts), delete, assemble_objects (join objects into one, keeping places), select_plate, "
     "plates (list, add, delete plates), repair_object. Object names are unique: use the name the tool answers with.\n"
     "- Many of the same step (holes in 30 pieces, filaments of 20 objects, pauses on every plate): batch runs them in one "
-    "request; duplicate_object copies many at once; delete takes a list of objects.\n"
+    "request; duplicate_object copies many at once; delete takes a list of objects. Big projects: get_scene summary=true (or "
+    "plate / objects) instead of the whole scene; slice_plates for several plates; pocket_blockers for support blockers in "
+    "every sealed pocket; overhangs for overhangs and pocket ceilings. Use these instead of writing scripts: they are "
+    "faster and cost less. Checking: profile (printed area by height, holes subtracted) proves hollows and cuts; "
+    "check_plate finds overlaps, too-small gaps and parts off the plate; section also subtracts negative parts.\n"
     "- Layer heights: an object with a variable layer height (get_scene says so) ignores layer_height and height ranges; "
     "variable_layer_height reset clears it.\n"
     "- This chat: rename_chat names it (a new chat is named after the project).\n"
     "- Modeling: add_part / create_object shapes: box, rounded box, cylinder, tube (ring: keyring loops, spacers), cone, sphere, "
     "polygon (any flat outline from corners), text in any installed font (list_fonts; raised, or engraved as a negative part; "
-    "mirror=true on a face printed face down). boolean makes parts into real meshes: union, subtract, intersect, bake_holes. "
+    "mirror=true on a face printed face down), hull (convex 3D solid around points: wedges, ramps, angled cutters, "
+    "chamfers) and mesh (any closed solid); tilt_deg tilts any shape for angled cuts. Support blockers / enforcers are part "
+    "types too: a support_blocker cylinder inside a sealed pocket keeps supports out of it. boolean makes parts into real meshes: union, subtract, intersect, bake_holes. "
     "image_to_model turns a picture or SVG into a flat multi-color object, one part per filament (inlay, raised or flat; face "
     "top or bottom) - use it for badges, logos and signs instead of writing scripts.\n"
     "- Parts inside an object: move_part (any height; resize), set_filament, delete, add_part: a shape (above), a slab with the "
@@ -5088,7 +5799,7 @@ const char *INSTRUCTIONS =
     "- Color paint: paint_color - mode=set paints whole triangles chosen by facing (up / down / side), height, box, part with a "
     "filament (0 erases); mode=replace swaps one painted filament for another everywhere, keeping the painted shapes exactly; "
     "mode=clear. Typical: erase or recolor paint on side walls (facing=side) so colors stay on the faces.\n"
-    "- Supports: support settings, paint_supports (enforce / block / stand_here on surfaces by rule), support_zone (no-support and "
+    "- Supports: overhangs lists every overhang and pocket ceiling of an object by height; support settings, paint_supports (enforce / block / stand_here on surfaces by rule), support_zone (no-support and "
     "supports-only-here areas on the plate), support_report after slicing.\n"
     "- Height ranges: height_range gives a band of an object's height its own layer height or other settings (thick layers in a "
     "hidden body, thin ones at the details). Objects printed side by side need the same ranges to change filament on the same layers.\n"
@@ -5190,6 +5901,22 @@ json handle_rpc(const json &msg)
                         }
                     }
                 } seen;
+                std::map<size_t, size_t> before;
+                try {
+                    before = on_gui([]() -> json { return json(object_fingerprints()); }).get<std::map<size_t, size_t>>();
+                } catch (...) {
+                }
+                struct BackupSync
+                {
+                    const std::map<size_t, size_t> &before;
+                    ~BackupSync()
+                    {
+                        try {
+                            on_gui([this]() -> json { save_changed_for_backup(before); return {}; });
+                        } catch (...) {
+                        }
+                    }
+                } backup_sync{before};
                 try {
                     json out = t.run(args);
                     if (out.is_object() && out.contains("content"))
