@@ -42,3 +42,10 @@ compile_commands.json
 resources/web/device_page/assets/
 resources/web/device_page/index.html
 
+
+# MiniMe: local build logs, editor files, Python caches
+/build_done.txt
+/build_log.txt
+/SliceOfMe.code-workspace
+/.claude/launch.json
+__pycache__/
